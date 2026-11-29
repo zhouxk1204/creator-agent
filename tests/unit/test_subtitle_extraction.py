@@ -273,7 +273,8 @@ def test_extraction_produces_groups_srt_and_debug_outputs(input_path, tmp_path, 
         extraction_config=ExtractionConfig(confidence_threshold=0.9, min_cue_duration=0.05),
         ocr_engine=engine,
     )
-    assert len(engine.calls) == 5
+    # Group OCR plus the per-edge probes that verify the cue bounds.
+    assert len(engine.calls) >= 5
     srt = (output / "result.srt").read_text(encoding="utf-8")
     assert srt == ("1\n00:00:00,000 --> 00:00:00,120\nAAAAA\n\n2\n00:00:00,200 --> 00:00:00,280\nBBBBB\n")
     groups = json.loads((output / "groups" / "groups.json").read_text(encoding="utf-8"))
@@ -342,7 +343,7 @@ def test_low_confidence_triggers_fallback_frame(input_path, tmp_path, install_de
         extraction_config=ExtractionConfig(confidence_threshold=0.9, fallback_frames=2),
         ocr_engine=engine,
     )
-    assert len(engine.calls) == 3
+    assert len(engine.calls) >= 3  # group vote plus edge probes
     group = json.loads((output / "groups" / "groups.json").read_text(encoding="utf-8"))[0]
     assert group["status"] == "ok" and group["text"] == "AAAAA"
 
@@ -532,6 +533,25 @@ def test_weak_short_fragments_are_kept_out_of_the_srt(tmp_path):
     ]
 
 
+def test_a_number_without_a_letter_is_not_a_caption(tmp_path):
+    """A timer or watermark reads as "111" / "0000" and must not become a cue."""
+    extractor = SubtitleExtractor(
+        tmp_path,
+        ExtractionConfig(),
+        frame_width=FRAME_SIZE[0],
+        frame_height=FRAME_SIZE[1],
+        logger=logging.Logger("test"),
+        engine=None,
+        input_path=Path("episode.mp4"),
+    )
+    digits = make_extracted(1, "111", 0.0, 0.6, confidence=0.99)
+    zeros = make_extracted(2, "0000", 1.0, 1.6, confidence=0.99)
+    caption = make_extracted(3, "0点啦", 2.0, 2.6, confidence=0.99)
+
+    assert [extractor._is_srt_worthy(item) for item in (digits, zeros, caption)] == [False, False, True]
+    extractor._release()
+
+
 def test_unreadable_ocr_text_is_not_written_to_srt(input_path, tmp_path, install_decoder):
     install_decoder(["AAAAA", "AAAAA"])
     output = tmp_path / "task"
@@ -701,3 +721,174 @@ def test_default_task_dir_finds_the_repo_marker_for_inputs_outside_the_repo(tmp_
 
     outside = tmp_path / "Desktop" / "doraemon_944"
     assert paths.default_task_dir("944_1_ocr", outside) == materials / "944_1_ocr_srt"
+
+
+def _snap_extractor(tmp_path, coverage, config=None):
+    extractor = SubtitleExtractor(
+        tmp_path,
+        config or ExtractionConfig(),
+        frame_width=FRAME_SIZE[0],
+        frame_height=FRAME_SIZE[1],
+        logger=logging.Logger("test"),
+        engine=None,
+        input_path=tmp_path / "episode.mp4",
+    )
+    extractor._frame_coverage = coverage
+    return extractor
+
+
+def test_span_snapping_extends_a_cue_over_dropped_fragments(tmp_path):
+    """A dropped fragment on either side still shows this line, so it belongs in the cue."""
+    coverage = {}
+    for frame in range(100, 130):
+        coverage[frame] = 0.52
+    for frame in range(130, 140):
+        coverage[frame] = 0.52  # same caption, detection passed, OCR found nothing
+    extractor = _snap_extractor(tmp_path, coverage)
+    item = make_extracted(1, "等一下下", 3.3, 4.0)
+    item.group = SubtitleGroup(start_frame=104, end_frame=108, frame_count=5, missing_frames=0)
+    extractor._groups = [item]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    extractor._snap_spans_to_frames(times)
+
+    assert item.group.start_frame == 100
+    assert item.group.end_frame == 139
+    assert item.start_time == pytest.approx(100 / 30)
+    assert item.end_time == pytest.approx(140 / 30)
+    assert item.group.frame_count == 40
+    extractor._release()
+
+
+def test_span_snapping_stops_at_a_caption_of_another_width(tmp_path):
+    coverage = {frame: 0.52 for frame in range(100, 110)}
+    coverage.update({frame: 0.22 for frame in range(110, 130)})  # a short line, different cue
+    extractor = _snap_extractor(tmp_path, coverage)
+    first = make_extracted(1, "等一下下", 0.0, 0.2)
+    first.group = SubtitleGroup(start_frame=104, end_frame=106, frame_count=3, missing_frames=0)
+    second = make_extracted(2, "嗯", 3.7, 4.3)
+    second.group = SubtitleGroup(start_frame=112, end_frame=126, frame_count=15, missing_frames=0)
+    extractor._groups = [first, second]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    extractor._snap_spans_to_frames(times)
+
+    assert first.group.start_frame == 100 and first.group.end_frame == 109
+    assert second.group.start_frame == 110 and second.group.end_frame == 129
+    extractor._release()
+
+
+def test_span_snapping_needs_evidence_to_grow(tmp_path):
+    """Blank frames on both sides mean the cue already covers the whole caption."""
+    coverage = {frame: 0.5 for frame in range(110, 120)}
+    extractor = _snap_extractor(tmp_path, coverage)
+    item = make_extracted(1, "谢谢", 0.0, 0.3)
+    item.group = SubtitleGroup(start_frame=110, end_frame=119, frame_count=10, missing_frames=0)
+    extractor._groups = [item]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    original = (item.start_time, item.end_time)
+    extractor._snap_spans_to_frames(times)
+
+    assert item.group.start_frame == 110 and item.group.end_frame == 119
+    assert (item.start_time, item.end_time) == original
+    extractor._release()
+
+
+def _fitted(extractor, probes: dict[int, str], times):
+    extractor._probe_cache = dict(probes)
+    extractor._fit_spans_to_text(times)
+
+
+def test_cue_edges_grow_over_frames_that_still_read_the_line(tmp_path):
+    """The tracker drops frames a beat early; the crops still show the words."""
+    extractor = _snap_extractor(tmp_path, {})
+    item = make_extracted(1, "等一下下", 0.0, 0.0)
+    item.group = SubtitleGroup(start_frame=104, end_frame=108, frame_count=5, missing_frames=0)
+    extractor._groups = [item]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    probes = {frame: "等一下下" for frame in range(100, 113)}
+
+    _fitted(extractor, probes, times)
+
+    assert item.group.start_frame == 100
+    assert item.group.end_frame == 112
+    assert item.start_time == pytest.approx(100 / 30)
+    assert item.end_time == pytest.approx(113 / 30)
+    extractor._release()
+
+
+def test_cue_edges_shrink_over_frames_that_read_nothing(tmp_path):
+    """A mask can start a group before the glyphs appear, so the edges shrink too."""
+    extractor = _snap_extractor(tmp_path, {})
+    item = make_extracted(1, "谢谢", 0.0, 0.0)
+    item.group = SubtitleGroup(start_frame=110, end_frame=119, frame_count=10, missing_frames=0)
+    extractor._groups = [item]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    probes = {frame: "谢谢" for frame in range(113, 116)}
+
+    _fitted(extractor, probes, times)
+
+    assert item.group.start_frame == 113
+    assert item.group.end_frame == 115
+    assert item.start_time == pytest.approx(113 / 30)
+    assert item.end_time == pytest.approx(116 / 30)
+    extractor._release()
+
+
+def test_a_cue_never_swallows_the_frames_of_the_next_line(tmp_path):
+    extractor = _snap_extractor(tmp_path, {})
+    first = make_extracted(1, "等一下下", 0.0, 0.0)
+    first.group = SubtitleGroup(start_frame=100, end_frame=105, frame_count=6, missing_frames=0)
+    second = make_extracted(2, "嗯", 0.0, 0.0)
+    second.group = SubtitleGroup(start_frame=112, end_frame=118, frame_count=7, missing_frames=0)
+    extractor._groups = [first, second]
+    times = [(frame / 30, 1 / 30) for frame in range(200)]
+    probes = {frame: "等一下下" for frame in range(95, 130)}
+
+    _fitted(extractor, probes, times)
+
+    assert first.group.end_frame < second.group.start_frame
+    assert first.group.end_frame == 111
+    # The next line keeps the frames it was given: they read as another caption.
+    assert second.group.start_frame == 112 and second.group.end_frame == 118
+    extractor._release()
+
+
+def test_text_containment_tolerates_glued_background_letters():
+    from creator_agent.subtitle_extractor.extraction import text_containment
+
+    assert text_containment("贴纸啊", "LHHTJH贴纸啊光贴上去可不行") == 1.0
+    assert text_containment("我不去", "我不去啊") == 1.0
+    assert text_containment("是谁呢？", "我不去啊") < 0.5
+    assert text_containment("嗯", "嗯完全听不懂") == 1.0
+    assert text_containment("", "随便") == 0.0
+
+
+def test_fragment_with_the_same_width_merges_into_the_line(tmp_path):
+    coverage = {frame: 0.5 for frame in range(100, 160)}
+    extractor = _snap_extractor(tmp_path, coverage)
+    fragment = make_extracted(1, "LHHTJH贴纸啊光", 0.0, 0.1, confidence=0.4, status="low_confidence")
+    fragment.group = SubtitleGroup(start_frame=100, end_frame=102, frame_count=3, missing_frames=0)
+    line = make_extracted(2, "贴纸啊光贴上去可不行", 0.1, 2.0, confidence=0.98)
+    line.group = SubtitleGroup(start_frame=103, end_frame=159, frame_count=57, missing_frames=0)
+    extractor._groups = [fragment, line]
+    extractor._absorb_fragments()
+
+    assert len(extractor._groups) == 1
+    assert extractor._groups[0].text == "贴纸啊光贴上去可不行"
+    assert extractor._groups[0].group.start_frame == 100
+    assert extractor._groups[0].group.end_frame == 159
+    extractor._release()
+
+
+def test_different_line_of_another_width_is_not_absorbed(tmp_path):
+    coverage = {frame: 0.5 for frame in range(100, 110)}
+    coverage.update({frame: 0.2 for frame in range(110, 130)})
+    extractor = _snap_extractor(tmp_path, coverage)
+    first = make_extracted(1, "嗯？", 0.0, 0.3)
+    first.group = SubtitleGroup(start_frame=100, end_frame=109, frame_count=10, missing_frames=0)
+    second = make_extracted(2, "嗯", 0.3, 0.9)
+    second.group = SubtitleGroup(start_frame=110, end_frame=129, frame_count=20, missing_frames=0)
+    extractor._groups = [first, second]
+    extractor._absorb_fragments()
+
+    assert [item.text for item in extractor._groups] == ["嗯？", "嗯"]
+    extractor._release()

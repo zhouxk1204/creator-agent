@@ -27,6 +27,8 @@ from creator_agent.subtitle_extractor.srt import SrtCue, build_srt
 
 _TEXT_CHARACTER = re.compile("[0-9A-Za-z\u00c0-\u024f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 _CJK_TEXT = re.compile("[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
+# A caption always carries at least one letter; digits alone are a timer or a watermark.
+_LETTER_TEXT = re.compile("[A-Za-z\u00c0-\u024f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
 
 
 def normalize_caption(text: str) -> str:
@@ -41,6 +43,25 @@ def caption_similarity(left: str, right: str) -> float:
     if not a or not b:
         return 0.0
     return difflib.SequenceMatcher(None, a, b).ratio()
+
+
+def text_containment(left: str, right: str) -> float:
+    """How much of the shorter line reappears inside the longer one.
+
+    Fragments of one caption often come back with a piece missing or with
+    background letters glued to the front ("LHHTJH贴纸啊光"). Only the CJK part
+    is compared in that case, because the glued letters are noise, not text.
+    """
+    a, b = normalize_caption(left), normalize_caption(right)
+    cjk_a = "".join(_CJK_TEXT.findall(a))
+    cjk_b = "".join(_CJK_TEXT.findall(b))
+    if len(cjk_a) >= 2 and len(cjk_b) >= 2:
+        a, b = cjk_a, cjk_b
+    if not a or not b:
+        return 0.0
+    short, long = (a, b) if len(a) <= len(b) else (b, a)
+    matched = sum(block.size for block in difflib.SequenceMatcher(None, short, long).get_matching_blocks())
+    return matched / len(short)
 
 
 _CJK_SPACE = re.compile(r"([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff])\s+([\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff])")
@@ -90,6 +111,13 @@ class ExtractionConfig:
     rescue_padding: int = 6
     rescue_stroke_difference: int = 45
     rescue_score: float = 0.45
+    span_tolerance: float = 0.12
+    span_max_frames: int = 45
+    span_max_gap: int = 6
+    fragment_containment: float = 0.9
+    fragment_width_ratio: float = 2.0
+    probe_containment: float = 0.6
+    probe_gap: int = 2
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.confidence_threshold) or not 0.0 <= self.confidence_threshold <= 1.0:
@@ -108,6 +136,20 @@ class ExtractionConfig:
             raise ExtractionError("low-confidence minimum duration must be finite and non-negative")
         if not math.isfinite(self.min_cue_duration) or self.min_cue_duration < 0:
             raise ExtractionError("minimum cue duration must be finite and non-negative")
+        if not math.isfinite(self.span_tolerance) or not 0.0 < self.span_tolerance < 1.0:
+            raise ExtractionError("span coverage tolerance must be within 0..1")
+        if self.span_max_frames < 0:
+            raise ExtractionError("span extension limit cannot be negative")
+        if self.span_max_gap < 0:
+            raise ExtractionError("span gap allowance cannot be negative")
+        if not math.isfinite(self.fragment_containment) or not 0.0 < self.fragment_containment <= 1.0:
+            raise ExtractionError("fragment containment must be within 0..1")
+        if not math.isfinite(self.fragment_width_ratio) or self.fragment_width_ratio < 1.0:
+            raise ExtractionError("fragment width ratio must be at least 1.0")
+        if not math.isfinite(self.probe_containment) or not 0.0 < self.probe_containment <= 1.0:
+            raise ExtractionError("probe containment must be within 0..1")
+        if self.probe_gap < 0:
+            raise ExtractionError("probe gap must not be negative")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -124,6 +166,13 @@ class ExtractionConfig:
             "low_confidence_floor": self.low_confidence_floor,
             "low_confidence_min_duration": self.low_confidence_min_duration,
             "min_cue_duration": self.min_cue_duration,
+            "span_tolerance": self.span_tolerance,
+            "span_max_frames": self.span_max_frames,
+            "span_max_gap": self.span_max_gap,
+            "fragment_containment": self.fragment_containment,
+            "fragment_width_ratio": self.fragment_width_ratio,
+            "probe_containment": self.probe_containment,
+            "probe_gap": self.probe_gap,
         }
 
 
@@ -271,6 +320,9 @@ def is_srt_worthy(text: str, status: str, confidence: float, duration: float, co
         minimum = min(minimum, config.short_cue_min_duration)
     if duration < minimum:
         return False
+    if not _LETTER_TEXT.search(text):
+        # "111", "0000": a number with no letter in it is a timer or watermark.
+        return False
     if not _CJK_TEXT.search(text) and len(normalize_caption(text)) < 3:
         # "0", "Y", "CLe": one or two latin/digit glyphs are almost always a
         # piece of background, not a caption.
@@ -341,11 +393,15 @@ class SubtitleExtractor:
         self._groups: list[ExtractedGroup] = []
         self._next_group_id = 0
         self._detected_frames = 0
+        self._frame_coverage: dict[int, float] = {}
         self._processed_frames = 0
         self._ocr_calls = 0
         self._ocr_failures = 0
         self._merged_count = 0
         self._closed = False
+        # Saved crops let the cue edges be verified frame by frame later on.
+        self._probe_dirs = [folder for folder in (output_dir / "crops", Path(input_path) / "crops") if folder.is_dir()]
+        self._probe_cache: dict[int, str] = {}
 
     def observe(self, frame_index: int, image: Image.Image) -> None:
         self._processed_frames += 1
@@ -366,6 +422,7 @@ class SubtitleExtractor:
         sharp = sharpness(bgr, detection.mask) if detection.has_subtitle else 0.0
         if detection.has_subtitle:
             self._detected_frames += 1
+            self._frame_coverage[frame_index] = detection.coverage
             self._tracker.add(frame_index, detection.mask, image, sharp)
         else:
             self._tracker.skip(frame_index)
@@ -442,11 +499,13 @@ class SubtitleExtractor:
         for item in self._groups:
             if item.group.end_frame >= len(times):
                 raise ExtractionError(f"Group {item.group_id} points past the decoded frame count")
-            start, _ = times[item.group.start_frame]
-            end_start, end_duration = times[item.group.end_frame]
-            item.start_time = max(0.0, start)
-            item.end_time = max(item.start_time + 0.001, end_start + end_duration)
+            item.start_time, item.end_time = self._cue_times(item.group, times)
         self._merge_groups()
+        self._absorb_fragments()
+        if self._probe_dirs and self.engine is not None:
+            self._fit_spans_to_text(times)
+        else:
+            self._snap_spans_to_frames(times)
         for item in self._groups:
             item.in_srt = self._is_srt_worthy(item)
 
@@ -524,6 +583,211 @@ class SubtitleExtractor:
     def _is_srt_worthy(self, item: ExtractedGroup) -> bool:
         """Confident text always ships; weak or unreadably short fragments are dropped."""
         return is_srt_worthy(item.text, item.status, item.confidence, item.duration, self.config)
+
+    @staticmethod
+    def _cue_times(group: SubtitleGroup, times: list[tuple[float, float]]) -> tuple[float, float]:
+        """Cue start/end from the first and last frame that shows the line."""
+        start = max(0.0, times[group.start_frame][0])
+        end_start, end_duration = times[group.end_frame]
+        return start, max(start + 0.001, end_start + end_duration)
+
+    def _band_width(self, group: SubtitleGroup) -> float:
+        """Typical line width while the caption is on screen (0 when unknown)."""
+        widths = [
+            self._frame_coverage[frame]
+            for frame in range(group.start_frame, group.end_frame + 1)
+            if frame in self._frame_coverage
+        ]
+        if not widths:
+            return 0.0
+        return sorted(widths)[len(widths) // 2]
+
+    def _absorb_fragments(self) -> None:
+        """Fold a fragment of a caption back into the line it belongs to.
+
+        Detection flicker splits one caption into several groups, and a fragment
+        that OCRs to a piece of the line then becomes its own cue. The subtitle
+        looks like it flickers: a short cue, a hole, then the rest of the line.
+        Same width plus one text containing the other means one caption, so the
+        spans join and the better reading wins.
+        """
+        merged: list[ExtractedGroup] = []
+        for item in self._groups:
+            previous = merged[-1] if merged else None
+            if (
+                previous is not None
+                and previous.text
+                and item.text
+                and item.group.start_frame - previous.group.end_frame - 1 <= self.config.span_max_gap
+                and text_containment(previous.text, item.text) >= self.config.fragment_containment
+                and self._same_band_width(previous, item)
+            ):
+                self._absorb(previous, item)
+                self._merged_count += 1
+                continue
+            merged.append(item)
+        self._groups = merged
+
+    def _same_band_width(self, first: ExtractedGroup, second: ExtractedGroup) -> bool:
+        """Reject only a wildly different line width.
+
+        The reported coverage wobbles with whatever background strokes got into
+        the detected run (0.07 vs 0.12 for the same caption), so this is a sanity
+        band, not a measurement: the text containment carries the decision.
+        """
+        left, right = self._band_width(first.group), self._band_width(second.group)
+        if left <= 0 or right <= 0:
+            # No width evidence on one side: fall back to frame adjacency only.
+            return True
+        ratio = max(left, right) / min(left, right)
+        return ratio <= self.config.fragment_width_ratio
+
+    def _fit_spans_to_text(self, times: list[tuple[float, float]]) -> None:
+        """Trim and stretch each cue until the frames themselves agree with it.
+
+        The tracker sees a mask, not a caption: a mask stops matching a frame or
+        two before the glyphs are gone, and a stray bright patch starts a group a
+        frame or two before the glyphs appear. Believing the mask gives a cue that
+        starts early and ends early. So the boundary is decided by reading the
+        neighbouring crop: keep the frame while it still OCRs to this line, drop
+        the frame while it does not.
+        """
+        published = [item for item in self._groups if item.text]
+        claimed: set[int] = set()
+        for item in published:
+            claimed.update(range(item.group.start_frame, item.group.end_frame + 1))
+        frame_count = len(times)
+        for item in published:
+            group = item.group
+            text = item.text
+            first = self._first_matching(group.start_frame, group.end_frame, text, frame_count)
+            last = self._last_matching(group.start_frame, group.end_frame, text, frame_count)
+            start, end = group.start_frame, group.end_frame
+            if first is not None:
+                start = max(start, first)
+            if last is not None:
+                end = min(end, last)
+            if start > end:
+                continue
+            start = self._walk_to_text(start, -1, text, claimed, frame_count)
+            end = self._walk_to_text(end, 1, text, claimed, frame_count)
+            if start == group.start_frame and end == group.end_frame:
+                claimed.update(range(start, end + 1))
+                continue
+            claimed.update(range(start, end + 1))
+            group.start_frame, group.end_frame = start, end
+            group.frame_count = end - start + 1
+            group.missing_frames = 0
+            item.start_time, item.end_time = self._cue_times(group, times)
+
+    def _first_matching(self, start: int, end: int, text: str, frame_count: int) -> int | None:
+        stop = min(end, start + self.config.span_max_frames, frame_count - 1)
+        for frame in range(start, stop + 1):
+            if self._probe_matches(frame, text):
+                return frame
+        return None
+
+    def _last_matching(self, start: int, end: int, text: str, frame_count: int) -> int | None:
+        stop = max(start, end - self.config.span_max_frames)
+        for frame in range(min(end, frame_count - 1), stop - 1, -1):
+            if self._probe_matches(frame, text):
+                return frame
+        return None
+
+    def _walk_to_text(
+        self, origin: int, step: int, text: str, claimed: set[int], frame_count: int
+    ) -> int:
+        """Step away from ``origin`` while the crops keep reading this line."""
+        current = origin
+        misses = 0
+        for walked in range(1, self.config.span_max_frames + 1):
+            frame = origin + step * walked
+            if frame < 0 or frame >= frame_count or frame in claimed:
+                break
+            if self._probe_matches(frame, text):
+                current = frame
+                misses = 0
+            else:
+                misses += 1
+                if misses > self.config.probe_gap:
+                    break
+        return current
+
+    def _probe_matches(self, frame: int, text: str) -> bool:
+        reading = self._probe_text(frame)
+        if not reading:
+            return False
+        return text_containment(reading, text) >= self.config.probe_containment
+
+    def _probe_text(self, frame: int) -> str:
+        """OCR one saved crop; empty string when it cannot be read."""
+        cached = self._probe_cache.get(frame)
+        if cached is not None:
+            return cached
+        if self.engine is None:
+            return ""
+        for folder in self._probe_dirs:
+            path = folder / f"{frame:06d}.png"
+            if not path.is_file():
+                continue
+            try:
+                with Image.open(path) as handle:
+                    reading = self.engine.read(handle.convert("RGB"))
+            except Exception:  # a probe frame must never abort the run
+                self._ocr_failures += 1
+                return ""
+            self._ocr_calls += 1
+            text = clean_caption(reading.text)
+            self._probe_cache[frame] = text
+            return text
+        return ""
+
+    def _snap_spans_to_frames(self, times: list[tuple[float, float]]) -> None:
+        """Stretch each cue over the frames that actually show its line.
+
+        The tracker closes a group as soon as a mask stops matching, and the
+        dropped fragment on either side usually keeps showing the same caption.
+        The cue then starts a few frames late and the previous one ends a few
+        frames early, which reads as "the subtitle comes and goes too early".
+        A caption's width is steady while it is on screen, so a neighbouring
+        frame whose detected line has the same width belongs to this cue.
+        """
+        published = [item for item in self._groups if item.text]
+        claimed: set[int] = set()
+        for item in published:
+            claimed.update(range(item.group.start_frame, item.group.end_frame + 1))
+        for item in published:
+            group = item.group
+            reference = self._band_width(group)
+            if reference <= 0:
+                continue
+            start = self._extend_span(group.start_frame, -1, reference, claimed)
+            end = self._extend_span(group.end_frame, 1, reference, claimed)
+            if start == group.start_frame and end == group.end_frame:
+                continue
+            claimed.update(range(start, end + 1))
+            group.start_frame, group.end_frame = start, end
+            group.frame_count = end - start + 1
+            group.missing_frames = 0
+            item.start_time, item.end_time = self._cue_times(group, times)
+
+    def _extend_span(self, origin: int, step: int, reference: float, claimed: set[int]) -> int:
+        """Walk away from ``origin`` while frames keep showing a line this wide."""
+        current = origin
+        gap = 0
+        for walked in range(1, self.config.span_max_frames + 1):
+            frame = origin + step * walked
+            if frame < 0 or frame in claimed:
+                break
+            width = self._frame_coverage.get(frame)
+            if width is not None and abs(width - reference) <= self.config.span_tolerance * reference:
+                current = frame
+                gap = 0
+            else:
+                gap += 1
+                if gap > self.config.span_max_gap:
+                    break
+        return current
 
     def _merge_groups(self) -> None:
         """Join neighbouring groups that OCR to the same line.
