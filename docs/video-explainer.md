@@ -26,7 +26,7 @@
    ollama list
    ```
 
-4. **出第一版稿：**
+4. **出第一版稿：** Windows 上双击 [`bat/run_video_explainer.bat`](../bat/run_video_explainer.bat) 即可，不用手动切换目录。首次运行会在需要时用 `uv sync` 准备 Python 环境；FFmpeg 和模型服务仍需提前准备。其他平台可在仓库根目录运行：
 
    ```bash
    uv run video-explainer

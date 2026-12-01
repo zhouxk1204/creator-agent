@@ -42,3 +42,7 @@ def explain(
         typer.echo(f"未完成：{exc}", err=True)
         raise typer.Exit(1) from exc
     typer.echo(f"已完成：{result}")
+
+
+if __name__ == "__main__":
+    app()
