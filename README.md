@@ -216,10 +216,10 @@ uv run creator-agent translate video.mp4 --burn   # 已有 .zh.srt 直接烧录 
 把人工修正后的字幕喂回来，让 LLM 当"审校专家"分析 AI 翻译 vs 人工译文的差异，沉淀成知识库；
 之后每次 `translate` / `ja-asr --translate` 自动把相关术语、错误案例、翻译规则注入 prompt。
 
-目录由 `translate.project_dir` 指定；未配置时使用 `./data/subtitle-project`。仓库的 `config/settings.yaml` 显式配置了外部 Obsidian 库；要使用随仓库提供的数据，可从根目录运行 `uv run creator-agent learn data/subtitle-project`。
+仓库不附带字幕学习数据。把 `config/settings.yaml` 的 `translate.project_dir` 设为自己的字幕库（当前配置使用外部 Obsidian 库）。未配置时使用本机的 `./data/subtitle-project`，不纳入 Git。不使用二次学习时无需创建此目录。
 
 ```text
-data/subtitle-project/
+<字幕库>/
 ├── episodes/<剧集名>/          ← 每集放 3 个输入文件
 │   ├── 01_original_ja.srt      Qwen3-ASR 原始日文（ja-asr 产物）
 │   ├── 02_ai_zh.srt            AI 初翻（translate 的 .zh.srt 改名）
@@ -326,9 +326,7 @@ creator-agent/
 │   ├── video-explainer/           # 独立分镜工具，自带依赖、入口和测试
 │   ├── patches/social-auto-upload/ # 发布安装脚本使用的补丁，纳入 Git
 │   └── social-auto-upload/        # 安装时生成的第三方仓库，不纳入 Git
-├── data/
-│   ├── subtitle-project/          # 校订字幕、翻译知识库、学习报告
-│   └── character_library/         # 人物素材库：索引纳入 Git，收集到的图片仅在本机保存
+├── data/character_library/        # 人物素材库：索引纳入 Git，收集到的图片仅在本机保存
 ├── assets/                        # 程序使用的参考图、封面模板；验证视频放在 samples/
 ├── docs/                          # 操作手册与验证记录；需求文档放在 specs/
 ├── storage/                       # 采集产物、浏览器配置与 SQLite
@@ -338,7 +336,7 @@ creator-agent/
 
 主包的模块分工见 [架构说明](CLAUDE.md#key-layout-from-spec)。独立运行分镜切割时，按 [分镜工具手册](tools/video-explainer/README.md) 安装和测试；不需要把它装进主工程环境。
 
-**从旧目录升级**：Git 只会迁移受版本控制的文件。另一台机器若在根目录的 `subtitle-project/` 或 `character_library/` 有本机数据，请先备份；拉取后把旧目录中剩余的剧集、知识文件和人物图片等合并到 `data/` 下的同名库，重名文件先比对，不要直接覆盖。显式指向旧路径的 `translate.project_dir`、`--library` 和快捷方式需要相应调整。使用外部字幕库（如 Obsidian）的配置不用改；分镜工具的本地 `.venv` 请在新目录重建，不要搬动。
+**从旧目录升级**：另一台机器若在 `subtitle-project/` 或 `data/subtitle-project/` 保存过需要保留的校订字幕或翻译规则，请在拉取前备份到自己的字幕库；已有外部库的配置不用改。Git 不会迁移未跟踪的人物图片：旧 `character_library/` 中的本机资料需合并到 `data/character_library/`，重名文件先比对，并更新显式指定旧路径的 `--library` 和快捷方式。分镜工具的本地 `.venv` 请在新目录重建。
 
 ## 相关文档
 

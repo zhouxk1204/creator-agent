@@ -12,6 +12,8 @@ build/
 # data dirs, NOT source packages like src/creator_agent/storage/.
 /storage/
 /logs/
+/data/subtitle-project/
+/subtitle-project/
 .env
 
 # IDE
