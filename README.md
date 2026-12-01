@@ -319,7 +319,7 @@ brace-match 提取这块 blob（`undefined`→`null` 后 `json.loads`），拿�
 creator-agent/
 ├── src/creator_agent/             # 主 Python 包：采集、下载、ASR、翻译、硬字幕提取与 CLI
 ├── tests/                         # 主工程测试
-├── config/                        # 运行配置和工作流模板
+├── config/                        # 应用运行配置
 ├── scripts/                       # 复用主工程环境的命令行脚本
 ├── bat/                           # Windows 操作入口；旧版流程在 doraemon_legacy/
 ├── tools/
@@ -327,7 +327,8 @@ creator-agent/
 │   ├── patches/social-auto-upload/ # 发布安装脚本使用的补丁，纳入 Git
 │   └── social-auto-upload/        # 安装时生成的第三方仓库，不纳入 Git
 ├── data/character_library/        # 人物素材库：索引纳入 Git，收集到的图片仅在本机保存
-├── assets/                        # 程序使用的参考图、封面模板；验证视频放在 samples/
+├── assets/                        # 参考图、封面模板和验证样片（samples/）
+│   └── comfyui/workflows/         # ComfyUI 工作流 JSON，每个工作流一个文件
 ├── docs/                          # 操作手册与验证记录；需求文档放在 specs/
 ├── storage/                       # 采集产物、浏览器配置与 SQLite
 ├── input/、output/、publish/       # 本机处理与发布工作区
@@ -335,6 +336,8 @@ creator-agent/
 ```
 
 主包的模块分工见 [架构说明](CLAUDE.md#key-layout-from-spec)。独立运行分镜切割时，按 [分镜工具手册](tools/video-explainer/README.md) 安装和测试；不需要把它装进主工程环境。
+
+**ComfyUI 工作流**：从仓库根目录运行 `uv run python scripts/comfyui_run.py`（Windows 可双击 `bat/comfyui_upscale.bat`），默认使用[动漫 2 倍超分](assets/comfyui/workflows/anime_upscale_2x.json)。新增工作流时，把 JSON 放入同一目录，再将其路径作为第一个参数传给脚本即可，例如 `uv run python scripts/comfyui_run.py assets/comfyui/workflows/other.json`。
 
 **从旧目录升级**：另一台机器若在 `subtitle-project/` 或 `data/subtitle-project/` 保存过需要保留的校订字幕或翻译规则，请在拉取前备份到自己的字幕库；已有外部库的配置不用改。Git 不会迁移未跟踪的人物图片：旧 `character_library/` 中的本机资料需合并到 `data/character_library/`，重名文件先比对，并更新显式指定旧路径的 `--library` 和快捷方式。分镜工具的本地 `.venv` 请在新目录重建。
 

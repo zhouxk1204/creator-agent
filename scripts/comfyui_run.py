@@ -39,7 +39,7 @@ import httpx
 import websocket  # websocket-client
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_WORKFLOW = REPO_ROOT / "config" / "comfyui_anime_2x_workflow.json"
+DEFAULT_WORKFLOW = REPO_ROOT / "assets" / "comfyui" / "workflows" / "anime_upscale_2x.json"
 
 # How long the queue must stay empty (after activity) before we call it done.
 # Between meta batches the gap is ~instant, so a few seconds is a safe margin.
