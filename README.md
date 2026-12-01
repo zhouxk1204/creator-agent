@@ -302,6 +302,12 @@ brace-match 提取这块 blob（`undefined`→`null` 后 `json.loads`），拿�
 `page.evaluate`：风控状态下页面 JS 根本不会启动。拦截到的 `sns-video-*.xhscdn.com` mp4
 响应作为兜底。视频用 httpx + cookies + Referer 直接下载（CDN 不受 IP 风控影响）。
 
+## 本地视频解说（MVP）
+
+把一段 1～3 分钟的视频和对应的 UTF-8 字幕放在根目录 `input/video.mp4`、`input/subtitle.srt`。按[部署与验收手册](docs/video-explainer.md)准备 FFmpeg 和本地模型后，在仓库根目录运行 `uv run video-explainer`。结果在 `output/video-explainer/video/06_narration/`：TXT 用来读稿，JSON 用来逐句回查原片时间、画面和台词。只想核对抽帧时运行 `uv run video-explainer --through frames`，不需要启动模型。
+
+新流程在 `src/creator_agent/video_explainer/`，不依赖旧的分镜切割工具，也不重新做 ASR。
+
 ## 架构要点
 
 1. **插件化 Collector** —— `collector/base.py` 是抽象基类，抖音是首个实现。后续加 B 站 / YouTube 只需新增子包。

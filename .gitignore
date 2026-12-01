@@ -29,8 +29,9 @@ Thumbs.db
 # Test databases
 *.db
 
-# Episode splitter scratch dirs (scripts/split_episode.py)
-/input/
+# Local media inputs and generated outputs (shared by the video tools)
+/input/*
+!/input/.gitkeep
 /output/
 
 # Third-party auto-upload tool (installed by bat/setup_publish.bat; has its

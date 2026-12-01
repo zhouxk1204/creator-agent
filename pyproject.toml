@@ -45,6 +45,7 @@ subtitle-ocr = [
 [project.scripts]
 creator-agent = "creator_agent.cli.main:app"
 anime-subtitle-extractor = "creator_agent.subtitle_extractor.cli:app"
+video-explainer = "creator_agent.video_explainer.cli:app"
 
 [dependency-groups]
 dev = [

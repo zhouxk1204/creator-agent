@@ -16,8 +16,7 @@ FFmpeg 精确切割成独立视频
 scenes.json + postprocess_report.json
 ```
 
-后续阶段（Qwen3-VL 视频理解、字幕匹配、解说稿生成、TTS、自动剪辑）都以
-`scenes.json` 作为输入，本阶段不做这些事。
+本工具只负责分镜切割，不调用模型。要从整段视频和 SRT 直接生成解说稿，请从仓库根目录运行新的 [`video-explainer` 命令](../../docs/video-explainer.md)；它用固定 1 FPS 抽帧，不要求先生成 `scenes.json`。
 
 ---
 
