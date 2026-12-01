@@ -665,12 +665,10 @@ def test_merged_launcher_translates_before_any_platform_step():
 def test_setup_installs_biliup_runtime_patches():
     root = Path(__file__).resolve().parents[2]
     setup = (root / "bat" / "setup_publish.bat").read_text(encoding="ascii")
-    download_patch = (root / "patches" / "social-auto-upload" / "bilibili-runtime-download.patch").read_text(
-        encoding="utf-8"
-    )
-    progress_patch = (root / "patches" / "social-auto-upload" / "bilibili-upload-progress.patch").read_text(
-        encoding="utf-8"
-    )
+    patch_dir = root / "tools" / "patches" / "social-auto-upload"
+    assert r'set "SAU_PATCH=%REPO_ROOT%\tools\patches\social-auto-upload\%~1.patch"' in setup
+    download_patch = (patch_dir / "bilibili-runtime-download.patch").read_text(encoding="utf-8")
+    progress_patch = (patch_dir / "bilibili-upload-progress.patch").read_text(encoding="utf-8")
 
     assert "bilibili-runtime-download" in setup
     assert "bilibili-upload-progress" in setup

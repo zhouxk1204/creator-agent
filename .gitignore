@@ -40,12 +40,13 @@ Thumbs.db
 
 # Character material library: images are large/local-only; manifests (JSONL
 # index) and the directory skeleton stay in git.
-/character_library/inbox/
-/character_library/previews/
-/character_library/analysis/
-/character_library/characters/*/*.jpg
-/character_library/characters/*/*.jpeg
-/character_library/characters/*/*.png
+# Also protect images left in the old root-level library after a git pull.
+**/character_library/inbox/
+**/character_library/previews/
+**/character_library/analysis/
+**/character_library/characters/*/*.jpg
+**/character_library/characters/*/*.jpeg
+**/character_library/characters/*/*.png
 /demo.mp4
 /_clip*.mp4
 /_*.py

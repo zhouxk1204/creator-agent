@@ -48,7 +48,7 @@ uv run python scripts/collect_character_frames.py --episode 935_1
 产物：
 
 ```
-character_library/
+data/character_library/
 ├── inbox/935_1/                         # 通过质量过滤的候选图（原始参考图）
 │   ├── 935_1_V003_T001240_C01.jpg
 │   └── ...
@@ -62,12 +62,12 @@ character_library/
 
 ### 第 3 步：人工分类（手动，复制不是移动）
 
-1. 打开 `character_library/previews/935_1/contact_sheet_001.jpg` 逐页浏览。
+1. 打开 `data/character_library/previews/935_1/contact_sheet_001.jpg` 逐页浏览。
 2. 看中某张 → 按联系表上的编号（如 `V003_T001240_C01`）到 `inbox/935_1/` 找到原图 `935_1_V003_T001240_C01.jpg`。
 3. **复制**到对应角色文件夹：
 
 ```
-character_library/characters/
+data/character_library/characters/
 ├── doraemon/        哆啦A梦
 ├── nobita/          大雄
 ├── shizuka/         静香

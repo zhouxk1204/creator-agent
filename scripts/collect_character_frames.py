@@ -13,7 +13,7 @@ Usage:
 Default input layout (from split_scene.py):
     output/<episode_id>_scenes/scenes.json   +   output/<episode_id>.mp4
 
-Output layout (character_library/):
+Output layout (data/character_library/):
     inbox/<episode_id>/<candidate_id>.jpg        passed candidate frames
     previews/<episode_id>/contact_sheet_NNN.jpg  paged labelled overviews
     manifests/<episode_id>_candidates.jsonl      full index (source + filters + labels)
@@ -161,7 +161,7 @@ def main() -> int:
         "--scenes-json", type=Path, help="显式指定 scenes.json 路径（默认 output/<episode>_scenes/scenes.json）"
     )
     p.add_argument("--video", type=Path, help="显式指定故事视频路径（抽帧来源，默认按 scenes.json 的 source 解析）")
-    p.add_argument("--library", type=Path, default=Path("character_library"), help="素材库根目录")
+    p.add_argument("--library", type=Path, default=Path("data/character_library"), help="素材库根目录")
     p.add_argument("--preview", action="store_true", help="只显示抽帧计划，不提取")
     p.add_argument("--sync-labels", action="store_true", help="同步人工分类结果到索引")
     args = p.parse_args()

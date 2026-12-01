@@ -26,7 +26,7 @@ scenes.json + postprocess_report.json
 Python 3.11+，然后：
 
 ```bash
-cd video-explainer
+cd tools/video-explainer
 python -m venv .venv
 # Windows: .venv\Scripts\activate
 # macOS/Linux: source .venv/bin/activate

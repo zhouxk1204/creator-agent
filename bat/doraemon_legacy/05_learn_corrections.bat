@@ -12,7 +12,7 @@ echo ========================================
 echo   Learn from corrected subtitles
 echo ========================================
 echo.
-echo  Reads subtitle-project\episodes\^<ep^>\01_ja + 02_ai + 03_final .srt,
+echo  Reads corrected subtitles from episodes\ under the selected project directory,
 echo  analyzes AI-vs-human diffs, updates knowledge\ memory and reports\.
 echo  Next translation run injects the memory automatically.
 echo  Needs the local LLM server running (translate.* in config\settings.yaml).

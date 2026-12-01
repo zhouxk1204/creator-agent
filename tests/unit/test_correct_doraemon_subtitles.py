@@ -12,7 +12,8 @@ import pytest
 from creator_agent.config import TranslateSettings
 from creator_agent.translate import corrector
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
 
 import correct_doraemon_subtitles as cli  # noqa: E402
 import translate_doraemon as synopsis  # noqa: E402
@@ -327,40 +328,38 @@ def test_explicit_target_overrides_saved_materials(correction_run, materials_log
     assert state.read_text(encoding="utf-8") == "nonexistent saved folder\n"
 
 
+MATERIALS_LAUNCHERS = (
+    ROOT / "bat/doraemon/01_download_latest_materials.bat",
+    ROOT / "bat/doraemon_legacy/最新话doraemon素材下载.sh",
+)
+CORRECTION_LAUNCHER = ROOT / "bat/doraemon_legacy/06_correct_subtitles.bat"
+
+
 def test_materials_launchers_record_folder_before_download():
-    root = Path(__file__).resolve().parents[2]
-    for suffix, separator in (("bat", "\\"), ("sh", "/")):
-        launcher = (
-            root
-            / "bat"
-            / "doraemon"
-            / ("01_download_latest_materials.bat" if suffix == "bat" else "最新话doraemon素材下载.sh")
-        )
+    for launcher in MATERIALS_LAUNCHERS:
         data = launcher.read_bytes()
-        if suffix == "bat":
+        if launcher.suffix == ".bat":
             assert b"\n" not in data.replace(b"\r\n", b"")
         script = data.decode("utf-8").replace("\r\n", "\n")
         marker = script.index(".last_doraemon_materials")
-        if suffix == "bat":
+        if launcher.suffix == ".bat":
             assert script.startswith("@echo off\nsetlocal DisableDelayedExpansion\n")
             assert '"%PY%" scripts\\download_doraemon_materials.py %VIDEOARG%' in script
             assert marker < script.index("\n:story_only\n")
-            driver = (root / "scripts/download_doraemon_materials.py").read_text(encoding="utf-8")
+            driver = (ROOT / "scripts/download_doraemon_materials.py").read_text(encoding="utf-8")
             latest = driver.split("def latest_materials", 1)[1]
             assert latest.index("materials.mkdir") < latest.index("_save_materials_dir(materials)")
             assert latest.index("_save_materials_dir(materials)") < latest.index("LoggedProcess(")
             assert latest.index("LoggedProcess(") < latest.index("rc = _video_pipeline(episode, airdate, materials)")
             assert "os.replace(temp, path)" in driver
         else:
-            assert script.index("mkdir") < marker < script.index(f"scripts{separator}download_tver.py")
+            assert script.index("mkdir") < marker < script.index("scripts/download_tver.py")
             assert 'mv -f "$MATERIALS_TMP" "$MATERIALS_STATE"' in script
             assert script.index("exit 0") < marker
 
 
 def test_correction_launcher_uses_the_saved_folder_without_prompting():
-    root = Path(__file__).resolve().parents[2]
-    launcher = root / "bat" / "doraemon" / "06_correct_subtitles.bat"
-    data = launcher.read_bytes()
+    data = CORRECTION_LAUNCHER.read_bytes()
     assert b"\n" not in data.replace(b"\r\n", b"")
     script = data.decode("utf-8").replace("\r\n", "\n")
     assert script.startswith("@echo off\nsetlocal DisableDelayedExpansion\n")
@@ -376,19 +375,11 @@ def test_correction_launcher_is_ascii_only():
     # cmd.exe mis-parses non-ASCII lines after "chcp 65001" and executes half a
     # line as a command ('...来' is not recognized as an internal or external
     # command). Keep the launcher ASCII; Chinese docs live in the .md.
-    launcher = Path(__file__).resolve().parents[2] / "bat" / "doraemon" / "06_correct_subtitles.bat"
-    launcher.read_bytes().decode("ascii")
+    CORRECTION_LAUNCHER.read_bytes().decode("ascii")
 
 
 def test_materials_launchers_do_not_invoke_translation():
-    root = Path(__file__).resolve().parents[2]
-    for suffix in ("bat", "sh"):
-        launcher = (
-            root
-            / "bat"
-            / "doraemon"
-            / ("01_download_latest_materials.bat" if suffix == "bat" else "最新话doraemon素材下载.sh")
-        )
+    for launcher in MATERIALS_LAUNCHERS:
         script = launcher.read_text(encoding="utf-8")
         assert "scripts\\translate_doraemon.py" not in script
         assert "scripts/translate_doraemon.py" not in script

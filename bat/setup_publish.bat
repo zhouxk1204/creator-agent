@@ -122,7 +122,7 @@ pause >nul
 exit /b 0
 
 :apply_sau_patch
-set "SAU_PATCH=%REPO_ROOT%\patches\social-auto-upload\%~1.patch"
+set "SAU_PATCH=%REPO_ROOT%\tools\patches\social-auto-upload\%~1.patch"
 if not exist "%SAU_PATCH%" (
     echo [X] Missing compatibility patch: %SAU_PATCH%
     exit /b 1

@@ -183,7 +183,7 @@ class TranslateSettings(BaseModel):
     # Learning from human corrections (see `creator-agent learn`). Layout:
     # <project_dir>/{episodes/<ep>/{01_original_ja,02_ai_zh,03_final_zh}.srt,
     #               knowledge/*.json+md, reports/*}
-    project_dir: str = "./subtitle-project"
+    project_dir: str = "./data/subtitle-project"
     memory_cases: int = 10  # max similar past cases injected per translation batch
     # Vault integration: <project_dir>/简介/<stem>.md is auto-injected into the
     # translation prompt as story context when it exists; export_subtitles

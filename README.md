@@ -53,20 +53,22 @@ uv run creator-agent sync --creator douyin_12345 --days 3
 - **`bat/sync_creators.bat`** —— 同步所有已注册博主的昨天视频，参数透传（如 `bat\sync_creators.bat --days 3`）
 - **`bat/menu.bat`** —— 交互菜单（doctor / sync / creator list）
 
-### 哆啦A梦流水线（`bat/doraemon/`，按执行顺序编号）
+### 哆啦A梦流水线
 
-- **`01_download_latest_materials.bat`** —— 最新话素材一条龙：抓取资料/封面 → TVer 下载 → 分割 → 超分；详见 [完整流程](bat/doraemon/01_download_latest_materials.md)。
+日常的下载和发布入口在 `bat/doraemon/`；单步下载、分割、转写和学习等旧入口在 `bat/doraemon_legacy/`。
+
+- **`01_download_latest_materials.bat`** —— 最新话素材一条龙：抓取资料/封面 → TVer 下载 → 分割 → 超分；详见 [完整流程](bat/doraemon_legacy/01_download_latest_materials.md)。
 - **`01_download_tver.bat`** —— 下载 TVer 视频（默认最新一集哆啦A梦）：
   - 双击运行 → 下载最新一集到 `C:\Users\34696\Desktop\哆啦a梦生肉\`，仅保存 MP4（不生成缩略图和 info-json）；`--out-dir` 可指定目录
   - `--list` 只列出在播剧集；`--all` 下载全部在播；`--episode epenb4xglc` 指定一集；`--series <id或URL>` 换其他节目
   - 原理：`service-api.tver.jp` 内部 API 列剧集 + yt-dlp 下载（无加密 HLS，最高 1080p）
   - **需要 ffmpeg**（音视频分流合并）：Windows 自动复用 `settings.yaml` 的 `asr.ffmpeg_path`；macOS 用 `brew install ffmpeg`
-  - macOS/Linux 用等价的 `sh/tver.sh`（参数相同）
+  - macOS/Linux 从仓库根目录运行 `uv run python scripts/download_tver.py`（参数相同）
 - **`02_fetch_doraemon.bat`** —— 抓取哆啦A梦剧集页（标题 / 简介 / 图片）+ 翻译标题简介为中文：
-  - 双击运行 → 输入集数（如 `934`）；或命令行：`bat\doraemon\02_fetch_doraemon.bat 934`
+  - 双击运行 → 输入集数（如 `934`）；或命令行：`bat\doraemon_legacy\02_fetch_doraemon.bat 934`
   - 集数自动补零拼成 `https://www.tv-asahi.co.jp/doraemon/story/0934/`，资料直接存到 `~/Desktop/doraemon_934/`（`metadata.json`、故事图片）；日中标题/简介与平台标签统一保存到 metadata v2，不再生成简介 Markdown，也不依赖 Obsidian Vault
   - 翻译需要本地 LLM 服务，bat 会自动检测并启动（见 `bat/start_translate_server.bat`）
-  - macOS/Linux 用等价的 `sh/doraemon.sh 934`（不带参数则提示输入集数）
+  - macOS/Linux 用 `bash bat/doraemon_legacy/02_fetch_doraemon.sh 934`（不带参数则取最新已播出集）
 - **`03_split_episode.bat`** —— 把一集视频里的多个小故事切成独立单集（纯视觉检测标题封面，不用 OCR/AI）：
   - 双击运行 → 拖入视频或粘贴路径 → 检测到标题卡直接切割
   - 第一集从第一个标题卡开始（之前的 OP/引子自动舍弃；`--keep-intro` 保留）；文件名里的 `「标题」` 会用作单集名
@@ -75,34 +77,26 @@ uv run creator-agent sync --creator douyin_12345 --days 3
 - **`04_ja_asr.bat`** —— 日语视频去背景音 + ASR + 说话人分离 + 词级对齐字幕 + 翻译（需要 creator-asr-ja 环境，见下文）：
   - **双击运行 = 读取 `logs/.last_doraemon_materials`**：该记录中的素材目录同时作为输入和输出根目录，扫描其中所有视频，并把每个视频的 ASR 结果写到 `<素材目录>/<名字>/`；已有结果自动跳过
   - 默认只做 ASR 和边界审计；需要中文时自行加 `--translate`，烧录再加 `--burn`
-  - 或 `bat\doraemon\04_ja_asr.bat video.mp4` 只处理指定视频；`--input-dir` / `--out-dir` 可覆盖本次目录
+  - 或 `bat\doraemon_legacy\04_ja_asr.bat video.mp4` 只处理指定视频；`--input-dir` / `--out-dir` 可覆盖本次目录
   - 输出 `<名字>.alignment.<run>.srt` / `<名字>.timing.<run>.json` / `<名字>.txt` / `<名字>.srt` / `<名字>.transcript.json` 等审计与最终产物
-- **`05_learn_corrections.bat`** —— 二次学习：扫描 `subtitle-project/episodes/` 下各剧集的
+- **`05_learn_corrections.bat`** —— 二次学习：扫描 `translate.project_dir` 所指字幕库的 `episodes/` 下各剧集的
   `01_original_ja.srt` + `02_ai_zh.srt` + `03_final_zh.srt`，分析 AI 翻译 vs 人工修正的差异，
   沉淀到 `knowledge/` 知识库并生成 `reports/`；之后的翻译自动注入相关知识（需翻译服务在跑）
 - **`06_correct_subtitles.bat`** —— 按 `941_1_origin.srt` 的故事标识读取同目录 `metadata.json`：先写入中文标题/简介与平台标签，再用匹配的日中背景矫正并翻译字幕；双击默认使用上次素材目录，也可粘贴路径覆盖。
 - **`bat/publish_dual.bat`** —— 通用单故事发布入口：从同一份 metadata 选择故事发布，不再读取旧文本发布包。剪映按预填的 `<story_id>_final.mp4` 导出到素材目录，填写抖音两张独立封面路径，建议先用 `--story 941_1 --dry-run` 校验。字段标准见 [发布文档](docs/publish-package.md)。
-- **`bat/doraemon/03_publish.bat`** —— B 站 / 抖音统一批量入口：发布前先确认待发布故事的中文简介和标签，缺失时自动启动本地模型翻译；然后默认先优化 4K 封面并发布所有 `<story_id>_b.mp4`（**没有 `_b` 视频时自动跳过 B 站**），再生成横竖封面并发布 `<story_id>_dy.mp4`（根目录）或 `<story_id>_dy/` 中的剪映导出；每个平台上传前单独确认。`--only bilibili` / `--only douyin` 只跑对应平台，支持 `--story`、`--dry-run` 等参数。详见 [使用说明](bat/doraemon/03_publish.md)。
+- **`bat/doraemon/03_publish.bat`** —— B 站 / 抖音统一批量入口：发布前先确认待发布故事的中文简介和标签，缺失时自动启动本地模型翻译；然后默认先优化 4K 封面并发布所有 `<story_id>_b.mp4`（**没有 `_b` 视频时自动跳过 B 站**），再生成横竖封面并发布 `<story_id>_dy.mp4`（根目录）或 `<story_id>_dy/` 中的剪映导出；每个平台上传前单独确认。`--only bilibili` / `--only douyin` 只跑对应平台，支持 `--story`、`--dry-run` 等参数。详见 [使用说明](bat/doraemon_legacy/03_publish.md)。
 
-## 日漫硬字幕提取工具（独立工具，当前仅阶段 0）
+## 日漫硬字幕提取工具
 
-按 [PRD](new.md) 逐阶段开发，目前只做**视频逐帧解码与 PTS 帧索引**，
-不做字幕裁剪、检测、OCR、翻译或 SRT 输出，也不改动现有下载 / ASR 流水线。
+[硬字幕提取器](docs/anime-subtitle-extractor.md) 按 [PRD](docs/specs/anime-subtitle-extractor.md) 从视频帧检测字幕、分组，再用 OCR 生成 SRT；它与日语 ASR 和下面的翻译学习库是三个不同的入口。
+
+不装 OCR 也可以用仓库内的 60 秒样片验证解码和时间轴（输出目录须不存在或为空）：
 
 ```bash
-uv sync --extra subtitle-extractor
-uv run --extra subtitle-extractor anime-subtitle-extractor --input "D:/Anime/episode01.mp4"
-# 只验证时间轴、不保存逐帧 PNG；指定新目录避免覆盖已有结果：
-uv run --extra subtitle-extractor anime-subtitle-extractor --input "D:/Anime/episode01.mp4" --output "output/episode01_index" --no-save-frames
+uv run --extra subtitle-extractor anime-subtitle-extractor --input assets/samples/subtitle-clip.mp4 --output output/subtitle-clip --no-crop --no-ocr --no-save-frames
 ```
 
-默认输出 `output/<视频名>/`：`video_info.json`、`frame_index.csv`、`frames/`、
-`timestamp_anomalies.jsonl`、`analysis.log`、`task_status.json`。
-保留原始 PTS，不用平均 FPS 强行构造 VFR 时间轴；所有时序回退都有来源记录。
-默认保留每帧 PNG，建议先用 30～60 秒片段验证，注意磁盘空间。
-已有非空目录不会被覆盖；阶段 0 暂不支持断点恢复或 Windows EXE。
-
-详细参数、时间轴规则和实际视频验证步骤见 [阶段 0 使用说明](docs/anime-subtitle-extractor.md)。
+需要生成 SRT 时，按[安装与运行说明](docs/anime-subtitle-extractor.md#安装与运行)配置 OCR；Windows 入口是 `bat/subtitle/run_subtitle_srt.bat`。
 
 ## 日语 ASR（去背景音 + 说话人分离 + Qwen3-ASR + 词级对齐字幕）
 
@@ -222,10 +216,10 @@ uv run creator-agent translate video.mp4 --burn   # 已有 .zh.srt 直接烧录 
 把人工修正后的字幕喂回来，让 LLM 当"审校专家"分析 AI 翻译 vs 人工译文的差异，沉淀成知识库；
 之后每次 `translate` / `ja-asr --translate` 自动把相关术语、错误案例、翻译规则注入 prompt。
 
-目录约定（`settings.yaml` 的 `translate.project_dir`，默认 `./subtitle-project`）：
+目录由 `translate.project_dir` 指定；未配置时使用 `./data/subtitle-project`。仓库的 `config/settings.yaml` 显式配置了外部 Obsidian 库；要使用随仓库提供的数据，可从根目录运行 `uv run creator-agent learn data/subtitle-project`。
 
-```
-subtitle-project/
+```text
+data/subtitle-project/
 ├── episodes/<剧集名>/          ← 每集放 3 个输入文件
 │   ├── 01_original_ja.srt      Qwen3-ASR 原始日文（ja-asr 产物）
 │   ├── 02_ai_zh.srt            AI 初翻（translate 的 .zh.srt 改名）
@@ -235,12 +229,12 @@ subtitle-project/
 └── reports/                    （episode_report.csv + project_report.html）
 ```
 
-用法：双击 `bat\doraemon\05_learn_corrections.bat`，或 `uv run creator-agent learn`
+用法：双击 `bat\doraemon_legacy\05_learn_corrections.bat`，或 `uv run creator-agent learn`
 （需翻译服务在跑）。幂等——同一集重复 learn 不会膨胀；`translation_rules.md` 手工增删下次翻译即生效。
 
 ## 剧集分割（split_episode）
 
-命令行用法（mac / linux / 进阶；Windows 双击 `bat\doraemon\03_split_episode.bat` 即可）：
+命令行用法（mac / linux / 进阶；Windows 双击 `bat\doraemon_legacy\03_split_episode.bat` 即可）：
 
 ```bash
 uv run python scripts/split_episode.py input/935.mp4 --preview   # 只检测，生成预览图，不切割
@@ -321,28 +315,30 @@ brace-match 提取这块 blob（`undefined`→`null` 后 `json.loads`），拿�
 
 ## 目录结构
 
-```
+```text
 creator-agent/
-├── config/settings.yaml           # 配置
-├── src/creator_agent/
-│   ├── models/        # Creator, CollectedVideo, Video, VideoStatus
-│   ├── storage/       # FileStorage: profile.json / video.mp4 / cover.jpg / metadata.json
-│   ├── repository/    # SQLite Repository
-│   ├── browser/       # BrowserManager (Playwright)
-│   ├── collector/     # base.py + douyin/{collector,parser,time_parser,selectors/} + xhs/
-│   ├── downloader/    # httpx + cookies, Playwright 拦截兜底
-│   ├── asr/           # FunASR 转写 + 日语 ASR（ja_worker/aligner_worker/cue_splitter/speaker_turns）
-│   ├── translate/     # 日译中（translator/burner）+ 二次学习（alignment/memory/learn）
-│   ├── pipeline/      # PipelineRunner - 状态机驱动
-│   ├── scheduler/     # run_once; crontab 做定时
-│   └── cli/           # Typer
-├── scripts/           # 独立脚本：split_episode / download_tver / fetch_doraemon / translate_doraemon 等
-├── bat/               # Windows 快捷方式（含 doraemon/ 流水线 01~05）
-├── sh/                # macOS/Linux 等价脚本
-├── tests/{unit,integration,e2e}/
-├── storage/           # gitignore - 下载产物与 SQLite
-└── logs/              # gitignore
+├── src/creator_agent/             # 主 Python 包：采集、下载、ASR、翻译、硬字幕提取与 CLI
+├── tests/                         # 主工程测试
+├── config/                        # 运行配置和工作流模板
+├── scripts/                       # 复用主工程环境的命令行脚本
+├── bat/                           # Windows 操作入口；旧版流程在 doraemon_legacy/
+├── tools/
+│   ├── video-explainer/           # 独立分镜工具，自带依赖、入口和测试
+│   ├── patches/social-auto-upload/ # 发布安装脚本使用的补丁，纳入 Git
+│   └── social-auto-upload/        # 安装时生成的第三方仓库，不纳入 Git
+├── data/
+│   ├── subtitle-project/          # 校订字幕、翻译知识库、学习报告
+│   └── character_library/         # 人物素材库：索引纳入 Git，收集到的图片仅在本机保存
+├── assets/                        # 程序使用的参考图、封面模板；验证视频放在 samples/
+├── docs/                          # 操作手册与验证记录；需求文档放在 specs/
+├── storage/                       # 采集产物、浏览器配置与 SQLite
+├── input/、output/、publish/       # 本机处理与发布工作区
+└── logs/                          # 运行日志与上次素材目录记录
 ```
+
+主包的模块分工见 [架构说明](CLAUDE.md#key-layout-from-spec)。独立运行分镜切割时，按 [分镜工具手册](tools/video-explainer/README.md) 安装和测试；不需要把它装进主工程环境。
+
+**从旧目录升级**：Git 只会迁移受版本控制的文件。另一台机器若在根目录的 `subtitle-project/` 或 `character_library/` 有本机数据，请先备份；拉取后把旧目录中剩余的剧集、知识文件和人物图片等合并到 `data/` 下的同名库，重名文件先比对，不要直接覆盖。显式指向旧路径的 `translate.project_dir`、`--library` 和快捷方式需要相应调整。使用外部字幕库（如 Obsidian）的配置不用改；分镜工具的本地 `.venv` 请在新目录重建，不要搬动。
 
 ## 相关文档
 
