@@ -53,12 +53,16 @@ uv run --extra subtitle-extractor anime-subtitle-extractor --input episode01.mp4
 ### Windows 一键启动
 
 ```bat
-bat\subtitle\run_subtitle_srt.bat                        :: demo.mp4 + 中文 OCR
+bat\subtitle\run_subtitle_srt.bat                        :: 素材目录里所有 *_ocr.mp4 + 中文 OCR
 bat\subtitle\run_subtitle_srt.bat "D:\Anime\ep01.mp4"    :: 自动输出到 <素材目录>\ep01_srt
 bat\subtitle\run_subtitle_srt.bat "D:\Anime\ep01.mp4" japan
 ```
 
-参数依次是输入视频、OCR 语言（默认 `ch`）、输出目录（默认素材目录下的 `<文件名>_srt`，无记录时 `output\<文件名>_srt`）。脚本会：
+**不带参数**时，输入不是 `demo.mp4`，而是 `logs/.last_doraemon_materials` 记录的素材目录里
+每一个 `*_ocr.mp4`（当前话的 OCR 用低分辨率副本），逐文件跑一遍，每个视频一个任务目录；
+目录已记录但里面没有 `*_ocr.mp4` 时才回退到 `demo.mp4`。
+
+带参数时参数依次是输入视频、OCR 语言（默认 `ch`）、输出目录（默认素材目录下的 `<文件名>_srt`，无记录时 `output\<文件名>_srt`）。脚本会：
 检查 OCR 依赖 → 拒绝覆盖已存在的输出目录 → 实时打印单行进度条（`817 / 18718  0:04:24  45%`）→
 结束后打印 `result.json` 摘要（分组数、SRT 条数、前 5 条字幕）→ 把 `analysis.log`
 复制到 `logs\subtitle_<文件名>.log`。GPU 版跑 10 分钟片段约 8 分钟，CPU 版约 30～45 分钟。
