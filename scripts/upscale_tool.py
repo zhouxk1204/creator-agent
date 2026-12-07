@@ -31,6 +31,21 @@ INFERENCE_SCRIPT = REALESRGAN_DIR / "inference_realesrgan.py"
 MODEL_PATH = REALESRGAN_DIR / "weights/2x_AniScale2S_Compact_i8_60K.pth"
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi"}
 
+# Probe the upscale env's torch so a silent CPU fallback (far too slow) is caught
+# before the multi-hour run starts. Runs in a subprocess to keep torch out of this one.
+GPU_PROBE = (
+    "import json, sys\n"
+    "try:\n"
+    "    import torch\n"
+    "except Exception as exc:\n"
+    "    print(json.dumps({'error': f'{type(exc).__name__}: {exc}'}))\n"
+    "    sys.exit(0)\n"
+    "d = {'torch': torch.__version__, 'available': torch.cuda.is_available(), 'count': torch.cuda.device_count()}\n"
+    "if d['available'] and d['count']:\n"
+    "    d['name'] = torch.cuda.get_device_name(0)\n"
+    "print(json.dumps(d))\n"
+)
+
 
 def log(message: str, log_file: Path) -> None:
     LiveLog(log_file, "upscale").event(message)
@@ -200,6 +215,37 @@ def check_setup() -> None:
         raise RuntimeError("Missing upscale dependency:\n" + "\n".join(missing))
 
 
+def gpu_info() -> dict:
+    """Query the upscale env's CUDA state; Real-ESRGAN must run on the GPU."""
+    try:
+        result = subprocess.run(
+            [PYTHON_EXE, "-c", GPU_PROBE],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            check=False,
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            for line in reversed(result.stdout.splitlines()):
+                line = line.strip()
+                if line.startswith("{"):
+                    return json.loads(line)
+        return {"error": (result.stderr or result.stdout or "GPU probe failed").strip()[:500]}
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return {"error": f"{type(exc).__name__}: {exc}"}
+
+
+def gpu_label(info: dict) -> str:
+    if info.get("error"):
+        return f"unavailable ({info['error']})"
+    if info.get("available"):
+        name = info.get("name") or f"{info.get('count', 0)} device(s)"
+        return f"CUDA device 0 = {name}; torch={info.get('torch', '?')}"
+    return f"CUDA unavailable; torch={info.get('torch', '?')}"
+
+
 def _clean_workspace(workspace: Path, work_root: Path) -> None:
     if workspace.exists():
         shutil.rmtree(workspace)
@@ -276,7 +322,7 @@ def upscale(
         total = _frames(in_frames, "frame_*.jpg")
         if not total:
             raise RuntimeError("ffmpeg extracted no frames")
-        log(f"[EXTRACT DONE] {total} frames; [STAGE 2/3] Real-ESRGAN 2x inference", log_file)
+        log(f"[EXTRACT DONE] {total} frames; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0)", log_file)
         inference_started = time.monotonic()
         run(
             [
@@ -385,6 +431,20 @@ def main(argv: list[str] | None = None) -> int:
             check_setup()
         except RuntimeError as exc:
             log(f"[ERROR] {exc}", log_file)
+            return 1
+        log(
+            "[UPSCALE INFO] engine=Real-ESRGAN; model=realesr-animevideov3 (outscale=2); "
+            "decode=ffmpeg -hwaccel cuda; encode=h264_nvenc",
+            log_file,
+        )
+        gpu = gpu_info()
+        log(f"[GPU] {gpu_label(gpu)}", log_file)
+        if gpu.get("error") or not gpu.get("available"):
+            log(
+                "[ERROR] Real-ESRGAN inference requires a working CUDA GPU; CPU fallback is far too slow. "
+                "Fix the upscale env / NVIDIA driver, then rerun.",
+                log_file,
+            )
             return 1
 
     log(f"[INFO] Processing {len(videos)} explicit video(s)" + (" (--force)" if args.force else ""), log_file)
