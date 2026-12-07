@@ -24,6 +24,10 @@ rem is recorded but holds no *_ocr.mp4, this falls back to demo.mp4.
 rem Output root = the same recorded folder; falls back to output\ when absent.
 rem Runtime: about 3-4x the video length ^(decode + OCR^); a 10 min episode
 rem takes roughly 35-45 min on a normal PC.
+rem
+rem Self-provisioning: if uv, PyAV, OpenCV, PaddlePaddle, PaddleOCR or the CLI
+rem entry is missing, this file installs it automatically and then runs. It
+rem does not pause on success, so it can run unattended.
 rem ---------------------------------------------------------------------------
 
 call "%~dp0..\_bootstrap.bat"
@@ -40,27 +44,33 @@ if exist "%REPO_ROOT%\logs\.last_doraemon_materials" (
 if defined MAT if not exist "%MAT%\." set "MAT="
 
 echo.
-echo [1/4] Checking OCR dependencies ^(PyAV + paddlepaddle + paddleocr^)...
+echo [1/4] Checking OCR dependencies ^(PyAV + OpenCV + paddlepaddle + paddleocr^)...
 rem Module names differ from package names: PyAV imports as "av".
-set "OCR_PROBE=import importlib.util as u,sys;sys.exit(0 if all(u.find_spec(m) for m in ('av','paddle','paddleocr')) else 1)"
+set "OCR_PROBE=import importlib.util as u,sys;sys.exit(0 if all(u.find_spec(m) for m in ('av','cv2','numpy','PIL','paddle','paddleocr')) else 1)"
 "%PY%" -c "%OCR_PROBE%" >nul 2>&1
 if not errorlevel 1 goto :ocr_gpu
 
 rem -- Missing: install them here, so no manual step is ever needed. --
 echo.
 echo [*] OCR dependencies are missing - installing them now ^(first run only^).
-echo     Needed: PyAV ^(av^) + paddlepaddle + paddleocr.
+echo     Needed: PyAV ^(av^) + OpenCV + numpy + Pillow + paddlepaddle + paddleocr.
 echo     Several hundred MB are downloaded; needs internet and a few minutes.
 echo     Keep this window open.
 echo.
 where uv >nul 2>&1
 if errorlevel 1 if exist "%USERPROFILE%\.local\bin\uv.exe" set "PATH=%USERPROFILE%\.local\bin;%PATH%"
 where uv >nul 2>&1
+if not errorlevel 1 goto :uv_ready
+echo [*] uv is not installed - installing it now ^(first run only^).
+powershell -NoProfile -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+if exist "%USERPROFILE%\.local\bin\uv.exe" set "PATH=%USERPROFILE%\.local\bin;%PATH%"
+where uv >nul 2>&1
 if errorlevel 1 goto :ocr_no_uv
+:uv_ready
 
 rem Additive install: `uv pip install` only adds what is missing, it never prunes
 rem the packages other flows installed (covers, jianying, ...).
-set "OCRPKGS=av paddleocr"
+set "OCRPKGS=av pillow numpy opencv-python-headless paddleocr"
 "%PY%" -c "import importlib.util as u,sys;sys.exit(0 if u.find_spec('paddle') else 1)" >nul 2>&1
 if not errorlevel 1 goto :ocr_pkgs_ready
 
@@ -127,9 +137,15 @@ echo.
 set "EXE=%REPO_ROOT%\.venv\Scripts\anime-subtitle-extractor.exe"
 if not exist "%EXE%" (
     echo.
-    echo [X] CLI entry missing: %EXE%
-    echo     Run: uv sync --extra subtitle-extractor
-    goto :fail
+    echo [*] CLI entry missing - installing the project entry points now.
+    uv pip install --python "%PY%" -e "%REPO_ROOT%"
+    if not exist "%EXE%" (
+        echo.
+        echo [X] CLI entry still missing: %EXE%
+        echo     Run: uv sync --extra subtitle-extractor --extra subtitle-ocr
+        goto :fail
+    )
+    echo [OK] CLI entry installed.
 )
 
 rem -- Explicit video on the command line: one task, same as before. --
@@ -274,7 +290,6 @@ exit /b 1
 if not defined FAILED set "FAILED=0"
 if not "%FAILED%"=="0" goto :fail_rc
 echo.
-pause
 exit /b 0
 
 :fail_rc
@@ -285,7 +300,7 @@ pause
 exit /b 1
 
 :ocr_no_uv
-echo [X] uv is not installed, so the OCR dependencies cannot be installed.
+echo [X] uv could not be installed automatically.
 echo     Install it once ^(no admin rights needed^), then re-run this file:
 echo.
 echo         powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 ^| iex"

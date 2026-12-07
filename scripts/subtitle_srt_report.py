@@ -33,6 +33,7 @@ def main() -> int:
     print(f"  frames processed   : {summary['processed_frames']}")
     print(f"  frames with text   : {summary['detected_frames']} ({summary['detection_rate'] * 100:.1f}%)")
     print(f"  subtitle groups    : {summary['groups']} (merged {summary['merged_groups']})")
+    print(f"  style-rejected     : {summary.get('style_rejected', 0)} (signs / logos kept out of the SRT)")
     print(f"  OCR calls          : {summary['ocr_calls']} (failures {summary['ocr_failures']})")
     print(f"  SRT cues           : {summary['srt_cues']}")
     if cues:

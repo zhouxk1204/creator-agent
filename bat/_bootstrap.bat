@@ -43,13 +43,15 @@ if errorlevel 1 (
 )
 
 echo.
-echo [*] Python environment not ready - running "uv sync" ^(first run only^).
+echo [*] Python environment not ready - running "uv sync --inexact" ^(first run only^).
 echo     This may take a few minutes and needs an internet connection.
 echo.
-uv sync
+rem --inexact keeps extras installed later with `uv pip install` (PaddlePaddle,
+rem PyAV, covers/JianYing). A plain `uv sync` would prune them on this launch.
+uv sync --inexact
 if errorlevel 1 (
     echo.
-    echo [X] "uv sync" failed. Check your network connection and try again.
+    echo [X] "uv sync --inexact" failed. Check your network connection and try again.
     echo.
     exit /b 1
 )

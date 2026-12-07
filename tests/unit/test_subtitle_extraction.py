@@ -226,9 +226,11 @@ class FakeEngine:
     def __init__(self, readings):
         self.readings = list(readings)
         self.calls = []
+        self.regions = []
 
-    def read(self, image):
+    def read(self, image, *, region=None):
         self.calls.append(np.asarray(image.convert("RGB")).copy())
+        self.regions.append(region)
         reading = self.readings.pop(0)
         if isinstance(reading, Exception):
             raise reading
@@ -275,6 +277,9 @@ def test_extraction_produces_groups_srt_and_debug_outputs(input_path, tmp_path, 
     )
     # Group OCR plus the per-edge probes that verify the cue bounds.
     assert len(engine.calls) >= 5
+    # Group frames are read through the detected subtitle band, so a sign in
+    # the same crop cannot be glued onto the caption.
+    assert any(region is not None for region in engine.regions)
     srt = (output / "result.srt").read_text(encoding="utf-8")
     assert srt == ("1\n00:00:00,000 --> 00:00:00,120\nAAAAA\n\n2\n00:00:00,200 --> 00:00:00,280\nBBBBB\n")
     groups = json.loads((output / "groups" / "groups.json").read_text(encoding="utf-8"))
@@ -575,7 +580,7 @@ def test_cli_runs_ocr_and_reports_srt(tmp_path, monkeypatch):
     calls = []
     engine_calls = []
 
-    def fake_engine(name, language, device="auto"):
+    def fake_engine(name, language, device="auto", *, renderings=(), retry_confidence=0.6):
         engine_calls.append((name, language))
         return FakeEngine([])
 
@@ -628,6 +633,8 @@ def test_cli_runs_ocr_and_reports_srt(tmp_path, monkeypatch):
         (["--max-missing-frames", "-1"], "negative"),
         (["--min-group-frames", "0"], "at least 1"),
         (["--ocr-language", " "], "cannot be empty"),
+        (["--ocr-renderings", "bogus"], "unknown ocr rendering"),
+        (["--ocr-retry-confidence", "2"], "within 0..1"),
         (["--no-crop"], "needs an active crop region"),
     ],
 )
@@ -891,4 +898,115 @@ def test_different_line_of_another_width_is_not_absorbed(tmp_path):
     extractor._absorb_fragments()
 
     assert [item.text for item in extractor._groups] == ["嗯？", "嗯"]
+    extractor._release()
+
+
+def test_contrast_pass_recovers_a_low_contrast_caption():
+    crop = np.full((68, 432, 3), 40, np.uint8)
+    cv2.putText(crop, "AAAAA", (60, 55), cv2.FONT_HERSHEY_SIMPLEX, 1.1, (200, 200, 200), 3, cv2.LINE_AA)
+    bright_only = detect_subtitle(crop, DetectionConfig(contrast_enabled=False))
+    default = detect_subtitle(crop)
+    assert not bright_only.has_subtitle
+    assert default.has_subtitle and default.mask is not None
+
+
+def test_pipeline_parser_filters_lines_outside_the_subtitle_band():
+    result = [
+        {
+            "rec_texts": ["字幕", "招牌"],
+            "rec_scores": [0.95, 0.9],
+            "rec_boxes": np.array([[10, 10, 300, 40], [10, 200, 300, 230]], dtype=float),
+        }
+    ]
+    reading = _parse_pipeline_results(result, "fake", region=(0, 60), image_height=270)
+    assert reading.text == "字幕" and reading.box_count == 1
+
+
+def test_pipeline_parser_keeps_the_line_nearest_the_band():
+    result = [
+        {
+            "rec_texts": ["字幕", "招牌"],
+            "rec_scores": [0.95, 0.9],
+            "rec_boxes": np.array([[10, 10, 300, 40], [10, 200, 300, 230]], dtype=float),
+        }
+    ]
+    reading = _parse_pipeline_results(result, "fake", region=(150, 160), image_height=270)
+    assert reading.text == "招牌"
+
+
+def test_pipeline_parser_cannot_filter_without_boxes():
+    reading = _parse_pipeline_results(
+        [{"rec_texts": ["A", "B"], "rec_scores": [0.9, 0.8]}], "fake", region=(0, 10), image_height=100
+    )
+    assert reading.text == "AB"
+
+
+def test_style_filter_drops_a_one_off_sign_but_keeps_two_real_styles(tmp_path):
+    extractor = SubtitleExtractor(
+        tmp_path,
+        ExtractionConfig(),
+        frame_width=FRAME_SIZE[0],
+        frame_height=FRAME_SIZE[1],
+        logger=logging.Logger("test"),
+        engine=None,
+        input_path=tmp_path / "episode.mp4",
+    )
+    caption = (0.5, 0.5, 0.11, 235.0)
+    narrator = (0.5, 0.32, 0.09, 210.0)
+    sign = (0.95, 0.9, 0.04, 110.0)
+    captions = [make_extracted(index + 1, f"台词{index}", index * 1.0, index * 1.0 + 0.6) for index in range(5)]
+    narrations = [make_extracted(10 + index, f"旁白{index}", 10.0 + index, 10.6 + index) for index in range(4)]
+    signs = [make_extracted(99, "招牌", 20.0, 20.6)]
+    for item in captions:
+        item.style = caption
+    for item in narrations:
+        item.style = narrator
+    for item in signs:
+        item.style = sign
+    extractor._groups = [*captions, *narrations, *signs]
+    extractor._apply_style_filter()
+
+    assert all(item.style_ok for item in captions)
+    assert all(item.style_ok for item in narrations)
+    assert not signs[0].style_ok
+    extractor._release()
+
+
+def test_merge_keeps_band_and_style_evidence(tmp_path):
+    extractor = SubtitleExtractor(
+        tmp_path,
+        ExtractionConfig(),
+        frame_width=FRAME_SIZE[0],
+        frame_height=FRAME_SIZE[1],
+        logger=logging.Logger("test"),
+        engine=None,
+        input_path=tmp_path / "episode.mp4",
+    )
+    first = make_extracted(1, "好可爱", 0.0, 0.5)
+    first.group = SubtitleGroup(
+        start_frame=0,
+        end_frame=0,
+        frame_count=1,
+        missing_frames=0,
+        best_frames=[(0, Image.new("RGB", (4, 4)), 1.0)],
+        bands={0: (10, 40)},
+        styles={0: (0.5, 0.5, 0.1, 220.0)},
+    )
+    second = make_extracted(2, "好可爱！", 0.55, 1.0)
+    second.group = SubtitleGroup(
+        start_frame=1,
+        end_frame=1,
+        frame_count=1,
+        missing_frames=0,
+        best_frames=[(1, Image.new("RGB", (4, 4)), 1.0)],
+        bands={1: (12, 42)},
+        styles={1: (0.5, 0.5, 0.1, 218.0)},
+    )
+    extractor._groups = [first, second]
+    extractor._merge_groups()
+
+    assert len(extractor._groups) == 1
+    merged = extractor._groups[0].group
+    assert set(merged.bands) == {0, 1} and set(merged.styles) == {0, 1}
+    assert extractor._groups[0].style is not None
     extractor._release()

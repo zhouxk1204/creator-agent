@@ -35,6 +35,12 @@ class GroupingConfig:
             raise GroupingError("keep frames must be at least the candidate frame count")
 
 
+# Vertical extent of the detected text line in crop pixels.
+Band = tuple[int, int]
+# x-centre, y-centre, height (all as crop ratios) and stroke luma (0-255).
+Style = tuple[float, float, float, float]
+
+
 @dataclass
 class SubtitleGroup:
     start_frame: int
@@ -42,6 +48,9 @@ class SubtitleGroup:
     frame_count: int
     missing_frames: int
     best_frames: list[tuple[int, Image.Image, float]] = field(default_factory=list)
+    # Only frames still in ``best_frames`` are kept here; see GroupTracker._retain.
+    bands: dict[int, Band] = field(default_factory=dict)
+    styles: dict[int, Style] = field(default_factory=dict)
 
     @property
     def selected_frames(self) -> list[int]:
@@ -83,8 +92,19 @@ class GroupTracker:
         self._count = 0
         self._missing = 0
         self._best: list[tuple[int, Image.Image, float]] = []
+        self._bands: dict[int, Band] = {}
+        self._styles: dict[int, Style] = {}
 
-    def add(self, frame_index: int, mask: np.ndarray, image: Image.Image, sharpness: float) -> float | None:
+    def add(
+        self,
+        frame_index: int,
+        mask: np.ndarray,
+        image: Image.Image,
+        sharpness: float,
+        *,
+        band: Band | None = None,
+        style: Style | None = None,
+    ) -> float | None:
         similarity = None if self.last_mask is None else mask_iou(mask, self.last_mask)
         if self.last_mask is not None and similarity is not None:
             if similarity < self.config.similarity_threshold:
@@ -94,11 +114,17 @@ class GroupTracker:
             self._count = 0
             self._missing = 0
             self._best = []
+            self._bands = {}
+            self._styles = {}
         self._end = frame_index
         self._count += 1
         self._missing = 0
         self.last_mask = mask
         self.last_index = frame_index
+        if band is not None:
+            self._bands[frame_index] = band
+        if style is not None:
+            self._styles[frame_index] = style
         self._retain(frame_index, image, sharpness)
         return similarity
 
@@ -119,7 +145,9 @@ class GroupTracker:
             )
             left, right = self._best[best_neighbour], self._best[best_neighbour + 1]
             drop = best_neighbour if left[2] <= right[2] else best_neighbour + 1
-            self._best.pop(drop)
+            dropped = self._best.pop(drop)
+            self._bands.pop(dropped[0], None)
+            self._styles.pop(dropped[0], None)
 
     def skip(self, frame_index: int) -> None:
         if self._start is None:
@@ -138,6 +166,8 @@ class GroupTracker:
             frame_count=self._count,
             missing_frames=self._missing,
             best_frames=sorted(self._best, key=lambda item: item[0]),
+            bands=dict(self._bands),
+            styles=dict(self._styles),
         )
         self._reset()
         if group.frame_count >= self.config.min_group_frames:
@@ -152,5 +182,7 @@ class GroupTracker:
         self._count = 0
         self._missing = 0
         self._best = []
+        self._bands = {}
+        self._styles = {}
         self.last_mask = None
         self.last_index = None

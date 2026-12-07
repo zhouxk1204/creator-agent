@@ -40,6 +40,7 @@ class OcrReading:
     engine: str
     box_count: int
     status: str = "ok"
+    render: str = "color"
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -48,13 +49,21 @@ class OcrReading:
             "engine": self.engine,
             "box_count": self.box_count,
             "status": self.status,
+            "render": self.render,
         }
 
 
 class OcrEngine(Protocol):
     name: str
 
-    def read(self, image: Image.Image) -> OcrReading: ...
+    def read(self, image: Image.Image, *, region: tuple[int, int] | None = None) -> OcrReading: ...
+
+
+RENDERING_NAMES = ("color", "gray", "invert", "clahe", "otsu")
+DEFAULT_RENDERINGS = ("gray", "invert")
+
+# One recognised text line: text, score, and its vertical extent in the crop.
+Line = tuple[str, float, float | None, float | None]
 
 
 def normalize_language(language: str) -> str:
@@ -81,62 +90,160 @@ def _first_value(result: object, key: str) -> object | None:
     return None
 
 
-def _parse_pipeline_results(results: object, engine_name: str) -> OcrReading:
-    items = list(results) if results is not None else []
-    if not items:
-        return OcrReading("", 0.0, engine_name, 0, "empty")
-    texts = _first_value(items[0], "rec_texts") or []
-    scores = _first_value(items[0], "rec_scores") or []
-    cleaned: list[str] = []
-    kept_scores: list[float] = []
-    for text, score in zip(texts, scores, strict=False):
+def _y_range(box: object) -> tuple[float, float] | None:
+    """Vertical extent of a box given as x1,y1,x2,y2 or as four corner points."""
+    try:
+        values = np.asarray(box, dtype=float)
+    except (TypeError, ValueError):
+        return None
+    if values.ndim == 2 and values.shape[-1] == 4:
+        ys = np.concatenate([values[:, 1], values[:, 3]])
+        return float(ys.min()), float(ys.max())
+    if values.ndim >= 2 and values.shape[-1] == 2:
+        ys = values[..., 1]
+        return float(ys.min()), float(ys.max())
+    if values.ndim == 1 and values.size >= 4:
+        return float(min(values[1], values[3])), float(max(values[1], values[3]))
+    return None
+
+
+def _pipeline_lines(result: object) -> list[Line]:
+    texts = _first_value(result, "rec_texts") or []
+    scores = _first_value(result, "rec_scores") or []
+    boxes = _first_value(result, "rec_boxes")
+    if boxes is None:
+        boxes = _first_value(result, "rec_polys")
+    if boxes is None:
+        boxes = _first_value(result, "dt_polys")
+    lines: list[Line] = []
+    for position, (text, score) in enumerate(zip(texts, scores, strict=False)):
         text = str(text).strip()
         if not text:
             continue
-        cleaned.append(text)
-        kept_scores.append(float(score))
-    if not cleaned:
-        return OcrReading("", 0.0, engine_name, 0, "empty")
-    return OcrReading(
-        text="".join(cleaned),
-        confidence=sum(kept_scores) / len(kept_scores),
-        engine=engine_name,
-        box_count=len(cleaned),
-    )
+        y_range = None
+        if boxes is not None and position < len(boxes):  # type: ignore[arg-type]
+            y_range = _y_range(boxes[position])  # type: ignore[index]
+        lines.append((text, float(score), *(y_range or (None, None))))
+    return lines
 
 
-def _parse_legacy_results(results: object, engine_name: str) -> OcrReading:
+def _legacy_lines(results: object) -> list[Line]:
     """Parse the classic ``PaddleOCR.ocr`` list-of-lines format."""
     if not results:
-        return OcrReading("", 0.0, engine_name, 0, "empty")
-    lines = results[0] if isinstance(results, (list, tuple)) and len(results) == 1 else results
-    cleaned: list[str] = []
-    kept_scores: list[float] = []
-    for line in lines or []:
+        return []
+    entries = results[0] if isinstance(results, (list, tuple)) and len(results) == 1 else results
+    lines: list[Line] = []
+    for entry in entries or []:
         try:
-            _, (text, score) = line
+            quad, payload = entry
+            text, score = payload
         except (TypeError, ValueError):
             continue
         text = str(text).strip()
         if not text:
             continue
-        cleaned.append(text)
-        kept_scores.append(float(score))
-    if not cleaned:
-        return OcrReading("", 0.0, engine_name, 0, "empty")
+        y_range = _y_range(quad)
+        lines.append((text, float(score), *(y_range or (None, None))))
+    return lines
+
+
+def _select_lines(lines: list[Line], region: tuple[int, int] | None, height: int) -> list[Line]:
+    """Keep only the line the subtitle band points at.
+
+    The crop can hold a shop sign above or beside the caption; concatenating
+    every recognised line glued that sign onto the caption. When the band
+    filters everything out (the detector boxed only part of a glyph), keep the
+    line nearest the band instead of forgetting the caption.
+    """
+    if region is None or len(lines) <= 1:
+        return lines
+    low, high = region
+    pad = max(10, int(0.5 * max(1, high - low)), int(0.06 * max(1, height)))
+    inside = [line for line in lines if line[2] is not None and low - pad <= (line[2] + line[3]) / 2 <= high + pad]
+    if inside:
+        return inside
+    positioned = [line for line in lines if line[2] is not None]
+    if not positioned:
+        return lines
+    center = (low + high) / 2
+    return [min(positioned, key=lambda line: abs((line[2] + line[3]) / 2 - center))]
+
+
+def _reading_from_lines(lines: list[Line], engine_name: str, render: str) -> OcrReading:
+    if not lines:
+        return OcrReading("", 0.0, engine_name, 0, "empty", render)
+    scores = [line[1] for line in lines]
     return OcrReading(
-        text="".join(cleaned),
-        confidence=sum(kept_scores) / len(kept_scores),
+        text="".join(line[0] for line in lines),
+        confidence=sum(scores) / len(scores),
         engine=engine_name,
-        box_count=len(cleaned),
+        box_count=len(lines),
+        render=render,
     )
+
+
+def _parse_pipeline_results(
+    results: object,
+    engine_name: str,
+    region: tuple[int, int] | None = None,
+    image_height: int | None = None,
+) -> OcrReading:
+    items = list(results) if results is not None else []
+    if not items:
+        return OcrReading("", 0.0, engine_name, 0, "empty")
+    lines = _pipeline_lines(items[0])
+    height = image_height or int(max((line[3] or 0 for line in lines), default=0) or 1)
+    return _reading_from_lines(_select_lines(lines, region, height), engine_name, "color")
+
+
+def _parse_legacy_results(
+    results: object,
+    engine_name: str,
+    region: tuple[int, int] | None = None,
+    image_height: int | None = None,
+) -> OcrReading:
+    if not results:
+        return OcrReading("", 0.0, engine_name, 0, "empty")
+    lines = _legacy_lines(results)
+    height = image_height or int(max((line[3] or 0 for line in lines), default=0) or 1)
+    return _reading_from_lines(_select_lines(lines, region, height), engine_name, "color")
+
+
+def _render_image(bgr: np.ndarray, name: str) -> np.ndarray:
+    if name == "gray":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    if name == "invert":
+        return 255 - bgr
+    if name == "clahe":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        enhanced = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+        return cv2.cvtColor(enhanced, cv2.COLOR_GRAY2BGR)
+    if name == "otsu":
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+        _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+        return cv2.cvtColor(binary, cv2.COLOR_GRAY2BGR)
+    raise OcrError(f"Unknown OCR rendering: {name}. Supported: {', '.join(RENDERING_NAMES)}")
 
 
 class PaddleOcrEngine:
     name = "paddleocr"
 
-    def __init__(self, language: str = "japan", device: str = "auto") -> None:
+    def __init__(
+        self,
+        language: str = "japan",
+        device: str = "auto",
+        renderings: tuple[str, ...] = DEFAULT_RENDERINGS,
+        retry_confidence: float = 0.6,
+    ) -> None:
         self.language = normalize_language(language)
+        unknown = [name for name in renderings if name not in RENDERING_NAMES]
+        if unknown:
+            raise OcrError(f"Unknown OCR rendering(s): {', '.join(unknown)}; choose from {', '.join(RENDERING_NAMES)}")
+        self.renderings = tuple(name for name in renderings if name != "color")
+        if not 0.0 <= retry_confidence <= 1.0:
+            raise OcrError("OCR retry confidence must be within 0..1")
+        self.retry_confidence = retry_confidence
         try:
             import paddle
             from paddleocr import PaddleOCR
@@ -166,12 +273,36 @@ class PaddleOcrEngine:
         except TypeError:
             self._ocr = PaddleOCR(lang=self.language)
 
-    def read(self, image: Image.Image) -> OcrReading:
+    def read(self, image: Image.Image, *, region: tuple[int, int] | None = None) -> OcrReading:
         rgb = np.asarray(image.convert("RGB"))
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        height = int(bgr.shape[0])
+        best = self._read_bgr(bgr, region, height, "color")
+        if best.status != "empty" and best.confidence >= self.retry_confidence:
+            return best
+        # A caption the recogniser cannot read on the colour crop often reads
+        # cleanly once inverted or flattened to gray (dark glyphs, colour cast).
+        for render in self.renderings:
+            try:
+                candidate = _render_image(bgr, render)
+            except Exception:  # pragma: no cover - defensive
+                continue
+            reading = self._read_bgr(candidate, region, height, render)
+            if reading.status == "empty":
+                continue
+            if best.status == "empty" or reading.confidence > best.confidence:
+                best = reading
+            if best.confidence >= self.retry_confidence:
+                break
+        return best
+
+    def _read_bgr(self, bgr: np.ndarray, region: tuple[int, int] | None, height: int, render: str) -> OcrReading:
         if hasattr(self._ocr, "predict"):
-            return _parse_pipeline_results(self._ocr.predict(bgr), self.name)
-        return _parse_legacy_results(self._ocr.ocr(bgr, cls=False), self.name)
+            results = self._ocr.predict(bgr)
+            lines = _pipeline_lines(results[0]) if results else []
+        else:
+            lines = _legacy_lines(self._ocr.ocr(bgr, cls=False))
+        return _reading_from_lines(_select_lines(lines, region, height), self.name, render)
 
 
 def _device_summary(device: str, paddle: object) -> str:
@@ -216,13 +347,30 @@ def _resolve_device(requested: str, paddle: object) -> str:
     return "cpu"
 
 
-def create_ocr_engine(name: str, language: str, device: str = "auto") -> OcrEngine | None:
+def create_ocr_engine(
+    name: str,
+    language: str,
+    device: str = "auto",
+    renderings: tuple[str, ...] = DEFAULT_RENDERINGS,
+    retry_confidence: float = 0.6,
+) -> OcrEngine | None:
     key = name.strip().lower()
     if key in {"none", "off", "disabled"}:
         return None
     if key in {"auto", "paddleocr"}:
-        return PaddleOcrEngine(language, device)
+        return PaddleOcrEngine(language, device, renderings, retry_confidence)
     raise OcrError(f"Unknown OCR engine: {name}. Supported: auto, none, {', '.join(SUPPORTED_ENGINES)}")
+
+
+def parse_renderings(text: str) -> tuple[str, ...]:
+    """Parse ``--ocr-renderings``; 'none' or an empty string disables retries."""
+    names = [part.strip().lower() for part in text.split(",") if part.strip()]
+    if not names or names == ["none"]:
+        return ()
+    unknown = [name for name in names if name not in RENDERING_NAMES]
+    if unknown:
+        raise OcrError(f"Unknown OCR rendering(s): {', '.join(unknown)}; choose from {', '.join(RENDERING_NAMES)}")
+    return tuple(dict.fromkeys(names))
 
 
 def is_confident(reading: OcrReading, threshold: float) -> bool:

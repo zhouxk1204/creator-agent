@@ -48,7 +48,11 @@ class DetectionConfig:
     small_coverage_gate: float = 0.035
     small_run_min_height_ratio: float = 0.20
     small_run_min_aspect: float = 0.9
-    contrast_enabled: bool = False
+    # Colored and low-contrast captions slip past the bright top-hat, so the
+    # contrast pass runs by default. It is expensive on real frames, though, so
+    # it only runs when the bright pass already found something borderline.
+    contrast_enabled: bool = True
+    contrast_min_bright_score: float = 0.15
     contrast_kernel: int = 31
     contrast_percentile: float = 90.0
     contrast_min_value: int = 12
@@ -77,6 +81,8 @@ class DetectionConfig:
             raise DetectionError("detection height ratios are invalid")
         if not math.isfinite(self.horizontal_gap_ratio) or self.horizontal_gap_ratio <= 0:
             raise DetectionError("detection horizontal gap ratio must be finite and positive")
+        if not math.isfinite(self.contrast_min_bright_score) or not 0.0 <= self.contrast_min_bright_score <= 1.0:
+            raise DetectionError("contrast_min_bright_score must be within 0..1")
         if not math.isfinite(self.coverage_gate) or not 0.0 <= self.coverage_gate <= 1.0:
             raise DetectionError("detection coverage gate must be within 0..1")
         if not math.isfinite(self.small_coverage_gate) or not 0.0 <= self.small_coverage_gate < self.coverage_gate:
@@ -315,7 +321,13 @@ def detect_subtitle(image: np.ndarray, config: DetectionConfig = DetectionConfig
                 if bright_best is None or score > best_score:
                     bright_best, best_score = candidate, score
 
-    contrasted = _contrast_detection(image, gray, config) if config.contrast_enabled else None
+    bright_score = bright_best.score if bright_best is not None else 0.0
+    run_contrast = (
+        config.contrast_enabled
+        and (bright_best is None or not bright_best.has_subtitle)
+        and bright_score >= config.contrast_min_bright_score
+    )
+    contrasted = _contrast_detection(image, gray, config) if run_contrast else None
     candidates = [item for item in (bright_best, contrasted) if item is not None]
     if not candidates:
         return FrameDetection(0.0, False, 0, 0.0, 0.0, 0.0, None, None)

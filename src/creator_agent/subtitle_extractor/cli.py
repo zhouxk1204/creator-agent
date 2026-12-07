@@ -21,7 +21,7 @@ from creator_agent.subtitle_extractor.crop import (
 from creator_agent.subtitle_extractor.detection import DetectionConfig, DetectionError
 from creator_agent.subtitle_extractor.extraction import ExtractionConfig, ExtractionError
 from creator_agent.subtitle_extractor.grouping import GroupingConfig, GroupingError
-from creator_agent.subtitle_extractor.ocr import OcrError, create_ocr_engine
+from creator_agent.subtitle_extractor.ocr import OcrError, create_ocr_engine, parse_renderings
 from creator_agent.subtitle_extractor.reprocess import analyze_crops
 from creator_agent.subtitle_extractor.timeline import VideoAnalysisError
 
@@ -174,6 +174,18 @@ def main(
     ocr_fallback_frames: Annotated[
         int, typer.Option("--ocr-fallback-frames", help="Extra group frames to try when confidence is low.")
     ] = 2,
+    ocr_renderings: Annotated[
+        str,
+        typer.Option(
+            "--ocr-renderings",
+            help="Comma list of fallback renderings (color,gray,invert,clahe,otsu) used when the colour crop "
+            "is unreadable or below --ocr-retry-confidence; none disables retries.",
+        ),
+    ] = "gray,invert",
+    ocr_retry_confidence: Annotated[
+        float,
+        typer.Option("--ocr-retry-confidence", help="Try a fallback rendering when the colour read is below this."),
+    ] = 0.6,
     detection_threshold: Annotated[
         float, typer.Option("--detection-threshold", help="Subtitle-present score threshold (0-1).")
     ] = 0.40,
@@ -196,6 +208,13 @@ def main(
     min_cue_duration: Annotated[
         float, typer.Option("--min-cue-duration", help="Drop caption cues shorter than this (seconds).")
     ] = 0.2,
+    style_filter: Annotated[
+        bool,
+        typer.Option(
+            "--style-filter/--no-style-filter",
+            help="Keep only subtitle styles that dominate the episode; drops one-off signs and logos from the SRT.",
+        ),
+    ] = True,
 ) -> None:
     """Decode every frame, index PTS, and optionally crop the subtitle region."""
     if input_path is None and from_crops is None:
@@ -256,6 +275,12 @@ def main(
             raise typer.BadParameter("--min-cue-duration must be finite and non-negative")
         if not ocr_language.strip():
             raise typer.BadParameter("--ocr-language cannot be empty")
+        if not math.isfinite(ocr_retry_confidence) or not 0.0 <= ocr_retry_confidence <= 1.0:
+            raise typer.BadParameter("--ocr-retry-confidence must be within 0..1")
+        try:
+            renderings = parse_renderings(ocr_renderings)
+        except OcrError as exc:
+            raise typer.BadParameter(str(exc)) from exc
         try:
             extraction_config = ExtractionConfig(
                 detection=DetectionConfig(threshold=detection_threshold),
@@ -270,6 +295,7 @@ def main(
                 merge_gap=merge_gap,
                 merge_similarity=merge_similarity,
                 min_cue_duration=min_cue_duration,
+                style_filter=style_filter,
             )
         except (DetectionError, GroupingError, ExtractionError) as exc:
             raise typer.BadParameter(str(exc)) from exc
@@ -279,7 +305,13 @@ def main(
                 "first run may download models."
             )
             try:
-                engine = create_ocr_engine(ocr_engine, ocr_language, ocr_device)
+                engine = create_ocr_engine(
+                    ocr_engine,
+                    ocr_language,
+                    ocr_device,
+                    renderings=renderings,
+                    retry_confidence=ocr_retry_confidence,
+                )
                 echo(f"OCR device: {getattr(engine, 'summary', getattr(engine, 'device', 'n/a'))}")
             except OcrError as exc:
                 typer.echo(f"OCR unavailable: {exc}", err=True)
@@ -310,7 +342,8 @@ def main(
         summary = json.loads((reused / "result.json").read_text(encoding="utf-8"))["summary"]
         echo(
             f"Stages 2-5 completed in {time.monotonic() - started:.0f}s: "
-            f"{summary['groups']} groups ({summary['groups_with_text']} with text), "
+            f"{summary['groups']} groups ({summary['groups_with_text']} with text, "
+            f"{summary.get('style_rejected', 0)} style-rejected), "
             f"{summary['srt_cues']} SRT cues, {summary['ocr_calls']} OCR calls"
         )
         echo(f"SRT: {reused / 'result.srt'} | Groups: groups/groups.json")
@@ -356,7 +389,7 @@ def main(
     if extraction:
         echo(
             f"Stages 2-5 completed: {extraction['groups']} groups "
-            f"({extraction['groups_with_text']} with text), "
+            f"({extraction['groups_with_text']} with text, {extraction.get('style_rejected', 0)} style-rejected), "
             f"{extraction['detected_frames']}/{extraction['processed_frames']} frames detected, "
             f"{extraction['ocr_calls']} OCR calls"
         )

@@ -21,7 +21,13 @@ from creator_agent.subtitle_extractor.detection import (
     detect_subtitle,
     sharpness,
 )
-from creator_agent.subtitle_extractor.grouping import GroupingConfig, GroupTracker, SubtitleGroup
+from creator_agent.subtitle_extractor.grouping import (
+    Band,
+    GroupingConfig,
+    GroupTracker,
+    Style,
+    SubtitleGroup,
+)
 from creator_agent.subtitle_extractor.ocr import OcrEngine, OcrReading
 from creator_agent.subtitle_extractor.srt import SrtCue, build_srt
 
@@ -118,6 +124,16 @@ class ExtractionConfig:
     fragment_width_ratio: float = 2.0
     probe_containment: float = 0.6
     probe_gap: int = 2
+    # Keep only captions whose text sits where most captions sit. A sign or a
+    # channel logo is a one-off group; real subtitles share position, height
+    # and stroke brightness with hundreds of other groups, so cluster-mates are
+    # safe and outliers can be dropped without losing dialogue.
+    style_filter: bool = True
+    style_x_tolerance: float = 0.12
+    style_y_tolerance: float = 0.12
+    style_height_tolerance: float = 1.5
+    style_luma_tolerance: float = 70.0
+    style_cluster_share: float = 0.25
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.confidence_threshold) or not 0.0 <= self.confidence_threshold <= 1.0:
@@ -150,6 +166,14 @@ class ExtractionConfig:
             raise ExtractionError("probe containment must be within 0..1")
         if self.probe_gap < 0:
             raise ExtractionError("probe gap must not be negative")
+        for name in ("style_x_tolerance", "style_y_tolerance", "style_cluster_share"):
+            value = getattr(self, name)
+            if not math.isfinite(value) or not 0.0 <= value <= 1.0:
+                raise ExtractionError(f"{name} must be within 0..1")
+        if not math.isfinite(self.style_height_tolerance) or self.style_height_tolerance < 1.0:
+            raise ExtractionError("style_height_tolerance must be at least 1.0")
+        if not math.isfinite(self.style_luma_tolerance) or self.style_luma_tolerance < 0:
+            raise ExtractionError("style_luma_tolerance must be finite and non-negative")
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -173,6 +197,12 @@ class ExtractionConfig:
             "fragment_width_ratio": self.fragment_width_ratio,
             "probe_containment": self.probe_containment,
             "probe_gap": self.probe_gap,
+            "style_filter": self.style_filter,
+            "style_x_tolerance": self.style_x_tolerance,
+            "style_y_tolerance": self.style_y_tolerance,
+            "style_height_tolerance": self.style_height_tolerance,
+            "style_luma_tolerance": self.style_luma_tolerance,
+            "style_cluster_share": self.style_cluster_share,
         }
 
 
@@ -190,6 +220,8 @@ class ExtractedGroup:
     end_time: float = 0.0
     in_srt: bool = True
     readings: list[dict[str, Any]] = field(default_factory=list)
+    style: Style | None = None
+    style_ok: bool = True
 
     @property
     def duration(self) -> float:
@@ -210,6 +242,17 @@ class ExtractedGroup:
             "confidence": round(self.confidence, 4) if self.text else None,
             "status": self.status,
             "in_srt": self.in_srt,
+            "style": (
+                {
+                    "x_center": round(self.style[0], 4),
+                    "y_center": round(self.style[1], 4),
+                    "height": round(self.style[2], 4),
+                    "luma": round(self.style[3], 1),
+                }
+                if self.style is not None
+                else None
+            ),
+            "style_ok": self.style_ok,
             "ocr_engine": self.engine,
             "folder": self.folder,
             # Per-candidate OCR results live here instead of a file per group.
@@ -338,6 +381,67 @@ def is_srt_worthy(text: str, status: str, confidence: float, duration: float, co
     )
 
 
+def _band_and_style(bgr: np.ndarray, detection: FrameDetection) -> tuple[Band | None, Style | None]:
+    """Where the line sits, how tall it is, and how bright its strokes are.
+
+    The band narrows OCR to the tracked line; the style tuple lets the
+    post-processing keep only the caption style that dominates the episode.
+    """
+    if detection.bbox is None:
+        return None, None
+    left, top, width, height = detection.bbox
+    frame_height, frame_width = bgr.shape[:2]
+    if frame_height <= 0 or frame_width <= 0 or width <= 0 or height <= 0:
+        return None, None
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    if detection.mask is not None and np.count_nonzero(detection.mask) > 0:
+        luma = float(gray[detection.mask > 0].mean())
+    else:
+        region = gray[max(0, top) : min(frame_height, top + height), max(0, left) : min(frame_width, left + width)]
+        if region.size == 0:
+            return None, None
+        luma = float(region.mean())
+    band = (int(top), int(min(frame_height, top + height)))
+    style = (
+        (left + width / 2) / frame_width,
+        (top + height / 2) / frame_height,
+        height / frame_height,
+        luma,
+    )
+    return band, style
+
+
+def _median(values: list[float]) -> float:
+    ordered = sorted(values)
+    return ordered[len(ordered) // 2]
+
+
+def _group_style(group: SubtitleGroup) -> Style | None:
+    """Median style over the frames retained for OCR."""
+    if not group.styles:
+        return None
+    styles = list(group.styles.values())
+    return (
+        _median([style[0] for style in styles]),
+        _median([style[1] for style in styles]),
+        _median([style[2] for style in styles]),
+        _median([style[3] for style in styles]),
+    )
+
+
+def _style_matches(first: Style | None, second: Style | None, config: ExtractionConfig) -> bool:
+    if first is None or second is None:
+        return True
+    x1, y1, height1, luma1 = first
+    x2, y2, height2, luma2 = second
+    if abs(x1 - x2) > config.style_x_tolerance or abs(y1 - y2) > config.style_y_tolerance:
+        return False
+    low, high = sorted((height1, height2))
+    if low > 0 and high / low > config.style_height_tolerance:
+        return False
+    return abs(luma1 - luma2) <= config.style_luma_tolerance
+
+
 def _vote_text(readings: list[tuple[int, OcrReading]]) -> tuple[str, float]:
     """Pick the caption that most frames agree on.
 
@@ -423,7 +527,8 @@ class SubtitleExtractor:
         if detection.has_subtitle:
             self._detected_frames += 1
             self._frame_coverage[frame_index] = detection.coverage
-            self._tracker.add(frame_index, detection.mask, image, sharp)
+            band, style = _band_and_style(bgr, detection)
+            self._tracker.add(frame_index, detection.mask, image, sharp, band=band, style=style)
         else:
             self._tracker.skip(frame_index)
 
@@ -441,13 +546,15 @@ class SubtitleExtractor:
         calls = 0
         if self.engine is not None:
             candidates = group.ocr_frames(1 + self.config.fallback_frames)
+            bands = list(group.bands.values())
+            region = (min(item[0] for item in bands), max(item[1] for item in bands)) if bands else None
             votes: list[tuple[int, OcrReading]] = []
             failed = False
             for index, image, _ in candidates:
                 calls += 1
                 self._ocr_calls += 1
                 try:
-                    reading = self.engine.read(image)
+                    reading = self.engine.read(image, region=region)
                 except Exception as exc:  # OCR failures must not abort the whole task
                     self._ocr_failures += 1
                     failed = True
@@ -478,6 +585,7 @@ class SubtitleExtractor:
             folder=folder_name,
             ocr_calls=calls,
             readings=readings,
+            style=_group_style(group),
         )
         self._groups.append(extracted)
         self.logger.debug(
@@ -502,12 +610,13 @@ class SubtitleExtractor:
             item.start_time, item.end_time = self._cue_times(item.group, times)
         self._merge_groups()
         self._absorb_fragments()
+        self._apply_style_filter()
         if self._probe_dirs and self.engine is not None:
             self._fit_spans_to_text(times)
         else:
             self._snap_spans_to_frames(times)
         for item in self._groups:
-            item.in_srt = self._is_srt_worthy(item)
+            item.in_srt = item.style_ok and self._is_srt_worthy(item)
 
         # Only groups that produced text are published; empty ones exist purely
         # for the grouping/merging bookkeeping above.
@@ -602,6 +711,44 @@ class SubtitleExtractor:
             return 0.0
         return sorted(widths)[len(widths) // 2]
 
+    def _apply_style_filter(self) -> None:
+        """Keep the caption styles that dominate the episode.
+
+        In-scene text (signs, labels, a channel logo) is usually a one-off
+        group at a different position, height or brightness. Clustering by
+        those features and counting *groups* (not frames) keeps a persistent
+        watermark from outweighing hundreds of captions. Every cluster within
+        ``style_cluster_share`` of the largest one survives, so a show that
+        legitimately uses two subtitle styles keeps both.
+        """
+        config = self.config
+        if not config.style_filter:
+            return
+        candidates = [
+            item for item in self._groups if item.text and item.style is not None and self._is_srt_worthy(item)
+        ]
+        if len(candidates) < 2:
+            return
+        clusters: list[list[ExtractedGroup]] = []
+        for item in sorted(candidates, key=lambda entry: entry.group.frame_count, reverse=True):
+            for cluster in clusters:
+                if _style_matches(item.style, cluster[0].style, config):
+                    cluster.append(item)
+                    break
+            else:
+                clusters.append([item])
+        largest = max(len(cluster) for cluster in clusters)
+        threshold = max(2, math.ceil(largest * config.style_cluster_share))
+        kept = [cluster for cluster in clusters if len(cluster) >= threshold]
+        if not kept:
+            # Two captions of different styles: too little evidence to decide
+            # which one is "the" subtitle, so keep both rather than empty the SRT.
+            return
+        keep = {id(item) for cluster in kept for item in cluster}
+        for item in candidates:
+            if id(item) not in keep:
+                item.style_ok = False
+
     def _absorb_fragments(self) -> None:
         """Fold a fragment of a caption back into the line it belongs to.
 
@@ -657,7 +804,9 @@ class SubtitleExtractor:
         for item in published:
             claimed.update(range(item.group.start_frame, item.group.end_frame + 1))
         frame_count = len(times)
-        for item in published:
+        # Style-rejected groups keep claiming their frames (the text is really
+        # there) but no probe OCR is spent trimming entrances no one will see.
+        for item in (entry for entry in published if entry.style_ok):
             group = item.group
             text = item.text
             first = self._first_matching(group.start_frame, group.end_frame, text, frame_count)
@@ -694,9 +843,7 @@ class SubtitleExtractor:
                 return frame
         return None
 
-    def _walk_to_text(
-        self, origin: int, step: int, text: str, claimed: set[int], frame_count: int
-    ) -> int:
+    def _walk_to_text(self, origin: int, step: int, text: str, claimed: set[int], frame_count: int) -> int:
         """Step away from ``origin`` while the crops keep reading this line."""
         current = origin
         misses = 0
@@ -821,14 +968,20 @@ class SubtitleExtractor:
             [*target.group.best_frames, *other.group.best_frames],
             key=lambda entry: entry[0],
         )[: self.config.grouping.keep_frames]
+        kept = {entry[0] for entry in frames}
         target.group = SubtitleGroup(
             start_frame=target.group.start_frame,
             end_frame=other.group.end_frame,
             frame_count=target.group.frame_count + other.group.frame_count,
             missing_frames=target.group.missing_frames + other.group.missing_frames,
             best_frames=frames,
+            bands={frame: band for frame, band in {**target.group.bands, **other.group.bands}.items() if frame in kept},
+            styles={
+                frame: style for frame, style in {**target.group.styles, **other.group.styles}.items() if frame in kept
+            },
         )
         target.end_time = max(target.end_time, other.end_time)
+        target.style = _group_style(target.group)
         target.ocr_calls += other.ocr_calls
         target.readings.extend(other.readings)
         if other.confidence > target.confidence:
@@ -852,6 +1005,7 @@ class SubtitleExtractor:
             ),
             "groups": len(self._groups),
             "groups_with_text": len(detected),
+            "style_rejected": sum(1 for item in self._groups if item.text and not item.style_ok),
             "srt_cues": sum(1 for item in self._groups if item.in_srt),
             "merged_groups": self._merged_count,
             "ocr_calls": self._ocr_calls,
