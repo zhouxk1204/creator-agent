@@ -34,6 +34,7 @@ from creator_agent.subtitle_extractor.extraction import (
 )
 from creator_agent.subtitle_extractor.grouping import GroupingConfig, GroupTracker, SubtitleGroup
 from creator_agent.subtitle_extractor.ocr import OcrReading, _parse_pipeline_results, normalize_language
+from creator_agent.subtitle_extractor.ocr_audit import audit_text
 from creator_agent.subtitle_extractor.reprocess import analyze_crops
 from creator_agent.subtitle_extractor.srt import SrtCue, build_srt, format_timestamp
 from creator_agent.subtitle_extractor.timeline import VideoAnalysisError
@@ -1010,3 +1011,42 @@ def test_merge_keeps_band_and_style_evidence(tmp_path):
     assert set(merged.bands) == {0, 1} and set(merged.styles) == {0, 1}
     assert extractor._groups[0].style is not None
     extractor._release()
+
+
+def test_audit_flags_text_in_the_wrong_script_for_the_language():
+    assert not audit_text("你好世界", "ch").suspect
+    assert not audit_text("こんにちは", "japan").suspect
+    kana_as_chinese = audit_text("こんにちは", "ch")
+    assert kana_as_chinese.reasons == ("unexpected_chars",)
+    assert "U+3053" in kana_as_chinese.characters
+
+
+def test_audit_flags_glued_latin_garbage_and_private_use():
+    assert "suspicious_latin_run" in audit_text("LHHTJH贴纸啊光", "ch").reasons
+    private = audit_text(chr(0xE000) + "你好", "ch")
+    assert private.reasons == ("private_use",) and private.characters == ("U+E000",)
+    assert audit_text("换行\n", "ch").reasons == ("control_char",)
+    assert not audit_text("ありがとう♪", "japan").suspect
+
+
+def test_suspicious_ocr_is_written_to_a_file_and_the_log(input_path, tmp_path, install_decoder):
+    install_decoder(["AAAAA", "AAAAA", "AAAAA"])
+    output = tmp_path / "task"
+    engine = FakeEngine([OcrReading("こんにちは", 0.99, "fake", 1)] * 20)
+    analyze_video(
+        input_path,
+        output_dir=output,
+        save_frames=False,
+        crop_config=CROP_CONFIG,
+        extraction_config=ExtractionConfig(ocr_language="ch", min_cue_duration=0.05),
+        ocr_engine=engine,
+    )
+
+    suspects_path = output / "ocr_suspects.jsonl"
+    assert suspects_path.is_file()
+    suspects = [json.loads(line) for line in suspects_path.read_text(encoding="utf-8").splitlines()]
+    assert suspects and all(entry["reasons"] == ["unexpected_chars"] for entry in suspects)
+    assert "こんにちは" in suspects_path.read_text(encoding="utf-8")
+    assert "Suspicious OCR text" in (output / "analysis.log").read_text(encoding="utf-8")
+    summary = json.loads((output / "result.json").read_text(encoding="utf-8"))["summary"]
+    assert summary["ocr_suspects"] == len(suspects)

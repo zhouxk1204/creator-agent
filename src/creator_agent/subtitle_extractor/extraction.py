@@ -29,6 +29,7 @@ from creator_agent.subtitle_extractor.grouping import (
     SubtitleGroup,
 )
 from creator_agent.subtitle_extractor.ocr import OcrEngine, OcrReading
+from creator_agent.subtitle_extractor.ocr_audit import audit_text
 from creator_agent.subtitle_extractor.srt import SrtCue, build_srt
 
 _TEXT_CHARACTER = re.compile("[0-9A-Za-z\u00c0-\u024f\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]")
@@ -100,6 +101,8 @@ class ExtractionConfig:
     grouping: GroupingConfig = field(default_factory=GroupingConfig)
     ocr_enabled: bool = True
     confidence_threshold: float = 0.85
+    # Expected script of the captions; drives the "strange character" audit.
+    ocr_language: str = "japan"
     fallback_frames: int = 2
     min_text_length: int = 1
     merge_gap: float = 0.8
@@ -138,6 +141,8 @@ class ExtractionConfig:
     def __post_init__(self) -> None:
         if not math.isfinite(self.confidence_threshold) or not 0.0 <= self.confidence_threshold <= 1.0:
             raise ExtractionError("OCR confidence threshold must be within 0..1")
+        if not self.ocr_language.strip():
+            raise ExtractionError("OCR language cannot be empty")
         if self.fallback_frames < 0:
             raise ExtractionError("OCR fallback frame count cannot be negative")
         if self.min_text_length < 1:
@@ -183,6 +188,7 @@ class ExtractionConfig:
             "min_group_frames": self.grouping.min_group_frames,
             "ocr_enabled": self.ocr_enabled,
             "confidence_threshold": self.confidence_threshold,
+            "ocr_language": self.ocr_language,
             "fallback_frames": self.fallback_frames,
             "min_text_length": self.min_text_length,
             "merge_gap": self.merge_gap,
@@ -502,6 +508,7 @@ class SubtitleExtractor:
         self._ocr_calls = 0
         self._ocr_failures = 0
         self._merged_count = 0
+        self._suspects: list[dict[str, Any]] = []
         self._closed = False
         # Saved crops let the cue edges be verified frame by frame later on.
         self._probe_dirs = [folder for folder in (output_dir / "crops", Path(input_path) / "crops") if folder.is_dir()]
@@ -549,6 +556,7 @@ class SubtitleExtractor:
             bands = list(group.bands.values())
             region = (min(item[0] for item in bands), max(item[1] for item in bands)) if bands else None
             votes: list[tuple[int, OcrReading]] = []
+            flagged: list[tuple[int, tuple[str, ...]]] = []
             failed = False
             for index, image, _ in candidates:
                 calls += 1
@@ -561,7 +569,26 @@ class SubtitleExtractor:
                     self.logger.exception("OCR failed at frame %d", index)
                     readings.append({"frame_index": index, "error": str(exc)})
                     continue
-                readings.append({"frame_index": index, **reading.as_dict()})
+                entry: dict[str, Any] = {"frame_index": index, **reading.as_dict()}
+                audit = audit_text(reading.text, self.config.ocr_language)
+                if audit.suspect:
+                    entry["suspect"] = list(audit.reasons)
+                    entry["suspect_chars"] = list(audit.characters)
+                    flagged.append((index, audit.reasons))
+                    self._suspects.append(
+                        {
+                            "group_id": group_id,
+                            "frame_index": index,
+                            "scope": "reading",
+                            "text": reading.text,
+                            "confidence": round(reading.confidence, 4),
+                            "status": reading.status,
+                            "render": reading.render,
+                            "reasons": list(audit.reasons),
+                            "characters": list(audit.characters),
+                        }
+                    )
+                readings.append(entry)
                 votes.append((index, reading))
             text, confidence = _vote_text(votes)
             if text and len(text.strip()) < self.config.min_text_length:
@@ -570,6 +597,28 @@ class SubtitleExtractor:
                 status = "ocr_error" if failed and not votes else "no_text"
             else:
                 status = "ok" if confidence >= self.config.confidence_threshold else "low_confidence"
+            group_audit = audit_text(text, self.config.ocr_language)
+            if group_audit.suspect and not flagged:
+                self._suspects.append(
+                    {
+                        "group_id": group_id,
+                        "frame_index": None,
+                        "scope": "group",
+                        "text": text,
+                        "confidence": round(confidence, 4),
+                        "status": status,
+                        "render": None,
+                        "reasons": list(group_audit.reasons),
+                        "characters": list(group_audit.characters),
+                    }
+                )
+                flagged.append((-1, group_audit.reasons))
+            if flagged:
+                detail = "; ".join(
+                    ("voted text" if index < 0 else f"frame {index}") + f" [{', '.join(reasons)}]"
+                    for index, reasons in flagged
+                )
+                self.logger.warning("Suspicious OCR text in group %04d: %r (%s)", group_id, text[:60], detail)
         if not text:
             # Empty groups stay in memory for merging bookkeeping but are not
             # published: no frame folder, no OCR detail, no entry in groups.json.
@@ -626,6 +675,7 @@ class SubtitleExtractor:
             json.dumps(groups_json, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
         )
         self._write_frame_text(times)
+        self._write_suspects()
         cues = [SrtCue(item.start_time, item.end_time, item.text, item.group_id) for item in published if item.in_srt]
         srt_text = build_srt(cues)
         (self.output_dir / "result.srt").write_text(srt_text, encoding="utf-8")
@@ -636,6 +686,7 @@ class SubtitleExtractor:
             "input_path": str(self.input_path),
             "srt": "result.srt",
             "groups_file": "groups/groups.json",
+            "ocr_suspects_file": "ocr_suspects.jsonl",
             "ocr_engine": self.engine.name if self.engine else None,
             "config": self.config.as_dict(),
             "summary": summary,
@@ -1010,10 +1061,18 @@ class SubtitleExtractor:
             "merged_groups": self._merged_count,
             "ocr_calls": self._ocr_calls,
             "ocr_failures": self._ocr_failures,
+            "ocr_suspects": len(self._suspects),
             "ocr_device": getattr(self.engine, "summary", None) if self.engine else None,
             "confidence_threshold": self.config.confidence_threshold,
             "srt": "result.srt",
         }
+
+    def _write_suspects(self) -> None:
+        """One JSONL record per suspicious OCR reading, for post-run triage."""
+        path = self.output_dir / "ocr_suspects.jsonl"
+        with path.open("w", encoding="utf-8") as handle:
+            for entry in self._suspects:
+                handle.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
     def close(self, status: str) -> None:
         """Release partial data after a failure; never pretends the task succeeded."""
@@ -1021,6 +1080,7 @@ class SubtitleExtractor:
             return
         self._release()
         self._closed = True
+        self._write_suspects()
         published = [item.as_dict() for item in self._groups if item.text]
         if published:
             (self.output_dir / "groups" / "groups.json").write_text(

@@ -291,6 +291,7 @@ def main(
                 ),
                 ocr_enabled=True,
                 confidence_threshold=ocr_confidence_threshold,
+                ocr_language=ocr_language,
                 fallback_frames=ocr_fallback_frames,
                 merge_gap=merge_gap,
                 merge_similarity=merge_similarity,

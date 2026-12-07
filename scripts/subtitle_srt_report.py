@@ -35,6 +35,8 @@ def main() -> int:
     print(f"  subtitle groups    : {summary['groups']} (merged {summary['merged_groups']})")
     print(f"  style-rejected     : {summary.get('style_rejected', 0)} (signs / logos kept out of the SRT)")
     print(f"  OCR calls          : {summary['ocr_calls']} (failures {summary['ocr_failures']})")
+    suspects = summary.get("ocr_suspects", 0)
+    print(f"  suspicious OCR     : {suspects}" + (" (see ocr_suspects.jsonl)" if suspects else ""))
     print(f"  SRT cues           : {summary['srt_cues']}")
     if cues:
         total = 0.0
