@@ -23,11 +23,13 @@ from fractions import Fraction
 from pathlib import Path
 
 from live_logging import LiveLog, install_interrupt_handler, progress_bar, run_logged
+from upscale_batch import BATCH_SIZES, BATCH_UNSUPPORTED
 
 REALESRGAN_DIR = Path(r"C:\to4k\Real-ESRGAN")
 PYTHON_EXE = Path(sys.executable)
 FFMPEG_EXE = REALESRGAN_DIR / "ffmpeg.exe"
 INFERENCE_SCRIPT = REALESRGAN_DIR / "inference_realesrgan.py"
+BATCH_SCRIPT = Path(__file__).resolve().with_name("upscale_batch.py")
 MODEL_PATH = REALESRGAN_DIR / "weights/2x_AniScale2S_Compact_i8_60K.pth"
 VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi"}
 
@@ -261,6 +263,45 @@ def is_complete(video: Path, output_dir: Path) -> bool:
     return output.is_file() and output.stat().st_size > 0
 
 
+def _run_inference(in_frames: Path, out_frames: Path, total: int, log_file: Path, batch_size: int) -> None:
+    started = time.monotonic()
+    args = [
+        "-n",
+        "realesr-animevideov3",
+        "--model_path",
+        MODEL_PATH,
+        "-i",
+        in_frames,
+        "-o",
+        out_frames,
+        "--outscale",
+        "2",
+        "--tile",
+        "0",
+        "-g",
+        "0",
+    ]
+
+    def infer(command: list[object]) -> None:
+        run(
+            command,
+            log_file,
+            cwd=REALESRGAN_DIR,
+            progress=lambda: _inference_progress(out_frames, total, started),
+            output_filter=_inference_output,
+        )
+
+    if batch_size > 1:
+        try:
+            infer([PYTHON_EXE, BATCH_SCRIPT, batch_size, INFERENCE_SCRIPT, *args])
+            return
+        except subprocess.CalledProcessError as exc:
+            if exc.returncode != BATCH_UNSUPPORTED:
+                raise
+            log("[WARNING] Using the original single-frame CUDA inference", log_file)
+    infer([PYTHON_EXE, INFERENCE_SCRIPT, *args])
+
+
 def upscale(
     video: Path,
     output_dir: Path,
@@ -268,6 +309,7 @@ def upscale(
     log_file: Path,
     *,
     force: bool = False,
+    batch_size: int = 1,
 ) -> bool:
     """Upscale one video and remove all of its temporary artifacts afterward."""
     output = output_dir / f"{video.stem}_4K.mp4"
@@ -322,32 +364,11 @@ def upscale(
         total = _frames(in_frames, "frame_*.jpg")
         if not total:
             raise RuntimeError("ffmpeg extracted no frames")
-        log(f"[EXTRACT DONE] {total} frames; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0)", log_file)
-        inference_started = time.monotonic()
-        run(
-            [
-                PYTHON_EXE,
-                INFERENCE_SCRIPT,
-                "-n",
-                "realesr-animevideov3",
-                "--model_path",
-                MODEL_PATH,
-                "-i",
-                in_frames,
-                "-o",
-                out_frames,
-                "--outscale",
-                "2",
-                "--tile",
-                "0",
-                "-g",
-                "0",
-            ],
+        log(
+            f"[EXTRACT DONE] {total} frames; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0; batch={batch_size})",
             log_file,
-            cwd=REALESRGAN_DIR,
-            progress=lambda: _inference_progress(out_frames, total, inference_started),
-            output_filter=_inference_output,
         )
+        _run_inference(in_frames, out_frames, total, log_file, batch_size)
         completed = _frames(out_frames, "frame_*_out.jpg")
         if completed != total:
             raise RuntimeError(f"Incomplete upscaled frames: {completed}/{total}")
@@ -408,11 +429,21 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path, required=True, help="directory for *_4K.mp4 and run_log.txt")
     parser.add_argument("--work-dir", type=Path, help="temporary workspace (default: OUTPUT/.upscale_tmp)")
     parser.add_argument("--force", action="store_true", help="replace existing *_4K.mp4 files")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        choices=BATCH_SIZES,
+        default=os.environ.get("UPSCALE_BATCH_SIZE", "").strip() or "1",
+        help="CUDA frames per batch (default: UPSCALE_BATCH_SIZE or 1)",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.batch_size not in BATCH_SIZES:
+        parser.error("UPSCALE_BATCH_SIZE must be 1, 2, or 4")
     output_dir = args.output_dir.expanduser().resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
     work_root = (args.work_dir or output_dir / ".upscale_tmp").expanduser().resolve()
@@ -453,7 +484,7 @@ def main(argv: list[str] | None = None) -> int:
     for index, video in enumerate(videos, 1):
         log(f"[VIDEO {index}/{len(videos)}] {video.name}", log_file)
         try:
-            if upscale(video, output_dir, work_root, log_file, force=args.force):
+            if upscale(video, output_dir, work_root, log_file, force=args.force, batch_size=args.batch_size):
                 done += 1
         except KeyboardInterrupt:
             log(

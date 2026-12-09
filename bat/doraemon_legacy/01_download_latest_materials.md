@@ -198,6 +198,10 @@ bat\doraemon_legacy\run_upscale.bat ^
 
 不复制输入，不扫描素材目录或 `C:\test\temps` 中的其他视频，也不删除历史 `C:\test` 内容。单独调用 `run_upscale.bat` 必须提供输入文件和 `--output-dir`；`--force` 重做已有输出。
 
+**可选帧批处理。** 默认仍逐帧推理。Windows CMD 中先执行 `set "UPSCALE_BATCH_SIZE=2"`，再在同一窗口运行 `bat\doraemon\01_download_latest_materials.bat`；确认显存还有余量后可试 `4`。单独运行 `run_upscale.bat` 也可以加 `--batch-size 2`，显式参数优先于环境变量。`1` 走原来的逐帧路径。批处理在一张 GPU 上用同一模型一次推理多帧，不改 2× 倍率、帧顺序或编码参数；批次显存不足时记日志并缩小批次，接口不兼容时继续用原单帧 GPU 路径。
+
+要测速，用同一个 30–60 秒切片分别运行 `--batch-size 1`、`2`、`4`，每次指定一个新的 `--output-dir`，否则可能复用已有 `_4K.mp4`。对比 `run_log.txt` 的推理 `frames/s`、`[BATCH DONE]` 的 PyTorch 峰值显存和整段耗时；批次越大越占显存，并不保证更快。
+
 每段视频按顺序执行：
 
 1. 在 `<素材目录>/.upscale_tmp/<视频名>/` 创建独立 `in_frames` / `out_frames`。

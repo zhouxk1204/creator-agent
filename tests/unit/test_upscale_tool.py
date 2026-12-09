@@ -3,14 +3,18 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import cv2
+import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
+import upscale_batch as batch  # noqa: E402
 import upscale_tool as tool  # noqa: E402
 
 
@@ -22,6 +26,8 @@ def setup(tmp_path, monkeypatch):
     for video in videos:
         video.write_bytes(b"original")
     monkeypatch.setattr(tool, "check_setup", lambda: None)
+    monkeypatch.setattr(tool, "gpu_info", lambda: {"available": True, "count": 1})
+    monkeypatch.delenv("UPSCALE_BATCH_SIZE", raising=False)
     monkeypatch.setattr(
         tool,
         "video_info",
@@ -402,3 +408,164 @@ def test_upscale_runner_uses_quiet_progress_without_changing_failure_codes(tmp_p
     assert run.call_args.kwargs["quiet"] is True
     assert run.call_args.kwargs["progress"] is callback
     assert run.call_args.kwargs["output_filter"] is tool._inference_output
+
+
+@pytest.mark.parametrize(
+    ("environment", "option", "size"), [(None, None, 1), ("2", None, 2), ("4", "2", 2), ("4", "1", 1)]
+)
+def test_batch_flag_or_environment_selects_inference_script(setup, monkeypatch, environment, option, size):
+    output, videos = setup
+    if environment is not None:
+        monkeypatch.setenv("UPSCALE_BATCH_SIZE", environment)
+    calls = fake_commands(monkeypatch, output)
+    args = [str(videos[0]), "--output-dir", str(output)]
+    if option is not None:
+        args.extend(["--batch-size", option])
+    assert tool.main(args) == 0
+    infer = calls[1]
+    if size == 1:
+        assert infer[1] == tool.INFERENCE_SCRIPT
+    else:
+        assert infer[1:4] == [tool.BATCH_SCRIPT, size, tool.INFERENCE_SCRIPT]
+    assert infer[infer.index("--model_path") + 1] == tool.MODEL_PATH
+    assert infer[infer.index("--outscale") + 1] == "2"
+
+
+def test_unsupported_batch_reuses_original_inference_command(setup, monkeypatch):
+    output, videos = setup
+    calls = fake_commands(monkeypatch, output)
+    run_legacy = tool.run
+    attempted = []
+
+    def run(command, *args, **kwargs):
+        if command[1] == tool.BATCH_SCRIPT:
+            attempted.append(command)
+            raise subprocess.CalledProcessError(batch.BATCH_UNSUPPORTED, command)
+        run_legacy(command, *args, **kwargs)
+
+    monkeypatch.setattr(tool, "run", run)
+    assert tool.main([str(videos[0]), "--output-dir", str(output), "--batch-size", "2"]) == 0
+    assert len(attempted) == 1
+    assert calls[1][1] == tool.INFERENCE_SCRIPT and calls[1][2:] == attempted[0][4:]
+
+
+def test_invalid_batch_environment_fails_before_creating_outputs(tmp_path, monkeypatch):
+    output = tmp_path / "output"
+    monkeypatch.setenv("UPSCALE_BATCH_SIZE", "3")
+    with pytest.raises(SystemExit) as exc:
+        tool.main(["input.mp4", "--output-dir", str(output)])
+    assert exc.value.code == 2
+    assert not output.exists()
+
+
+class FakeCudaOOMError(RuntimeError):
+    pass
+
+
+class FakeRealESRGANer:
+    device = "cuda:0"
+    tile_size = 0
+
+    def __init__(self, capacity):
+        self.capacity = capacity
+        self.batches = []
+
+    def model(self, tensor):
+        self.batches.append(tensor.shape[0])
+        if tensor.shape[0] > self.capacity:
+            raise FakeCudaOOMError("mock CUDA OOM")
+        return np.repeat(np.repeat(tensor, 2, axis=2), 2, axis=3)
+
+    def process(self):
+        self.output = self.model(self.img)
+
+    def enhance(self, image, outscale):
+        assert outscale == 2
+        self.img = image.transpose(2, 0, 1)[None]
+        self.process()
+        return self.output[0].transpose(1, 2, 0), "RGB"
+
+
+@pytest.fixture
+def batch_inputs(tmp_path, monkeypatch):
+    empty_cache = Mock()
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            current_stream=Mock(),
+            stream=lambda _: nullcontext(),
+            reset_peak_memory_stats=Mock(),
+            max_memory_allocated=lambda _: 1024**2,
+            empty_cache=empty_cache,
+            OutOfMemoryError=FakeCudaOOMError,
+        ),
+        device=lambda _: SimpleNamespace(type="cuda"),
+        no_grad=nullcontext,
+        cat=lambda tensors, dim: np.concatenate(tensors, axis=dim),
+    )
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    source = tmp_path / "抽帧"
+    output = tmp_path / "超分"
+    source.mkdir()
+    output.mkdir()
+    for index in (5, 2, 1, 4, 3):
+        ok, jpeg = cv2.imencode(".jpg", np.full((3, 5, 3), index * 20, dtype=np.uint8))
+        assert ok
+        (source / f"frame_{index:06d}.jpg").write_bytes(jpeg.tobytes())
+    return source, output, empty_cache
+
+
+@pytest.mark.parametrize(
+    ("limit", "batches", "retries"), [(4, [4, 1], 0), (2, [4, 2, 2, 1], 1), (1, [4, 2, 1, 1, 1, 1, 1], 2)]
+)
+def test_batched_inference_preserves_all_frames_and_retries_only_oom(
+    batch_inputs, limit, batches, retries, monkeypatch, capsys
+):
+    source, output, empty_cache = batch_inputs
+    engine = FakeRealESRGANer(limit)
+    load_engine = Mock(return_value=engine)
+    monkeypatch.setattr(batch, "_load_engine", load_engine)
+    engine_args = ["-i", str(source), "-o", str(output), "-n", "realesr-animevideov3", "--outscale", "2"]
+    assert batch.main(["4", "inference_realesrgan.py", *engine_args]) == 0
+    load_engine.assert_called_once_with(Path("inference_realesrgan.py"), engine_args)
+    assert engine.batches == batches
+    assert empty_cache.call_count == retries
+    images = sorted(output.glob("*.jpg"))
+    assert [image.name for image in images] == [f"frame_{index:06d}_out.jpg" for index in range(1, 6)]
+    for index, path in enumerate(images, 1):
+        image = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+        assert image.shape == (6, 10, 3) and np.all(image == index * 20)
+    assert "[BATCH DONE] frames=5" in capsys.readouterr().out
+
+
+def test_single_frame_oom_is_not_swallowed(batch_inputs):
+    source, output, _ = batch_inputs
+    with pytest.raises(FakeCudaOOMError):
+        batch._upscale_frames(FakeRealESRGANer(0), source, output, 2, 2)
+    assert not list(output.iterdir())
+
+
+def test_unexpected_model_error_does_not_retry_or_write_frames(batch_inputs):
+    source, output, empty_cache = batch_inputs
+    engine = FakeRealESRGANer(4)
+    engine.model = Mock(side_effect=RuntimeError("broken model"))
+    with pytest.raises(RuntimeError, match="broken model"):
+        batch._upscale_frames(engine, source, output, 4, 2)
+    engine.model.assert_called_once()
+    empty_cache.assert_not_called()
+    assert not list(output.iterdir())
+
+
+def test_engine_loader_uses_installed_cli_constructor_arguments(tmp_path):
+    script = tmp_path / "inference_realesrgan.py"
+    script.write_text(
+        "import sys\n"
+        "from types import SimpleNamespace\n"
+        "def RealESRGANer(**options):\n"
+        "    return SimpleNamespace(**options)\n"
+        "def main():\n"
+        "    RealESRGANer(model_path=sys.argv[1], half=True, gpu_id=0)\n"
+        "    raise AssertionError('legacy frame loop ran')\n",
+        encoding="utf-8",
+    )
+    engine = batch._load_engine(script, ["custom.pth"])
+    assert (engine.model_path, engine.half, engine.gpu_id) == ("custom.pth", True, 0)
