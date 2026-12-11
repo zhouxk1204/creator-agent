@@ -211,6 +211,10 @@ class LoggedProcess:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
         previous_separator = ""
+        # Windows children writing to a pipe translate "\n" into "\r\n". The "\r"
+        # must not be mistaken for a carriage-return progress refresh, so the
+        # paired "\n" is swallowed here instead of splitting one line in two.
+        skip_lf = False
 
         def forward(line: str, separator: str) -> None:
             if self.output_filter is not None and not self.output_filter(line):
@@ -235,9 +239,19 @@ class LoggedProcess:
         try:
             while chunk := self.proc.stdout.read(4096):
                 pending += decoder.decode(chunk)
+                if skip_lf:
+                    pending = pending[1:] if pending.startswith("\n") else pending
+                    skip_lf = False
                 while match := re.search(r"[\r\n]", pending):
                     line, separator = pending[: match.start()], match[0]
-                    pending = pending[match.end() :]
+                    rest = pending[match.end() :]
+                    if separator == "\r":
+                        if rest.startswith("\n"):
+                            rest = rest[1:]
+                            separator = "\n"
+                        else:
+                            skip_lf = True
+                    pending = rest
                     forward(line, separator)
                     previous_separator = separator
                 if self.interactive and pending:

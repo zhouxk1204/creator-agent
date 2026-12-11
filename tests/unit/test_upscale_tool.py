@@ -272,6 +272,28 @@ def test_inference_progress_uses_actual_output_frame_count(tmp_path, monkeypatch
     assert "[----------------]" in status
 
 
+def test_ffmpeg_banner_provides_metadata_when_ffprobe_is_missing(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "FFMPEG_EXE", tmp_path / "ffmpeg.exe")
+    monkeypatch.setattr(tool.shutil, "which", lambda name: None)
+    banner = (
+        "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'source.mp4':\n"
+        "  Duration: 00:00:15.07, start: 0.000000, bitrate: 1526 kb/s\n"
+        "  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p, "
+        "1280x720 [SAR 1:1 DAR 16:9], 1393 kb/s, 24 fps, 24 tbr, 12288 tbn\n"
+        "  Stream #0:1[0x2](und): Audio: aac (LC), 44100 Hz, stereo, fltp, 128 kb/s\n"
+    )
+    monkeypatch.setattr(tool.subprocess, "run", Mock(return_value=SimpleNamespace(returncode=0, stderr=banner)))
+    info = tool.video_info(tmp_path / "source.mp4")
+    assert (info["width"], info["height"], info["codec"]) == (1280, 720, "h264")
+    assert info["fps"] == 24.0
+    assert info["duration"] == pytest.approx(15.07)
+    assert info["frames"] == 362 and info["estimated"]
+
+
+def test_banner_without_a_video_stream_is_ignored():
+    assert tool.parse_ffmpeg_banner("Input #0, bad file\n") == {}
+
+
 @pytest.mark.parametrize("line", ["Testing 0 frame_000001", "Testing 1234 frame_001235", "Tile 1/4"])
 def test_routine_inference_lines_are_hidden(line):
     assert tool._inference_output(line) is False
@@ -411,7 +433,7 @@ def test_upscale_runner_uses_quiet_progress_without_changing_failure_codes(tmp_p
 
 
 @pytest.mark.parametrize(
-    ("environment", "option", "size"), [(None, None, 1), ("2", None, 2), ("4", "2", 2), ("4", "1", 1)]
+    ("environment", "option", "size"), [(None, None, 8), ("2", None, 2), ("4", "2", 2), ("4", "1", 1)]
 )
 def test_batch_flag_or_environment_selects_inference_script(setup, monkeypatch, environment, option, size):
     output, videos = setup
@@ -423,10 +445,7 @@ def test_batch_flag_or_environment_selects_inference_script(setup, monkeypatch, 
         args.extend(["--batch-size", option])
     assert tool.main(args) == 0
     infer = calls[1]
-    if size == 1:
-        assert infer[1] == tool.INFERENCE_SCRIPT
-    else:
-        assert infer[1:4] == [tool.BATCH_SCRIPT, size, tool.INFERENCE_SCRIPT]
+    assert infer[1:4] == [tool.BATCH_SCRIPT, size, tool.INFERENCE_SCRIPT]
     assert infer[infer.index("--model_path") + 1] == tool.MODEL_PATH
     assert infer[infer.index("--outscale") + 1] == "2"
 
@@ -495,6 +514,8 @@ def batch_inputs(tmp_path, monkeypatch):
             stream=lambda _: nullcontext(),
             reset_peak_memory_stats=Mock(),
             max_memory_allocated=lambda _: 1024**2,
+            max_memory_reserved=lambda _: 2 * 1024**2,
+            mem_get_info=lambda _: (3 * 1024**3, 16 * 1024**3),
             empty_cache=empty_cache,
             OutOfMemoryError=FakeCudaOOMError,
         ),
@@ -512,6 +533,64 @@ def batch_inputs(tmp_path, monkeypatch):
         assert ok
         (source / f"frame_{index:06d}.jpg").write_bytes(jpeg.tobytes())
     return source, output, empty_cache
+
+
+@pytest.mark.parametrize(("requested", "per_frame_mb", "free_mb"), [(8, 460, 15500), (16, 1030, 6000), (2, 460, 400)])
+def test_batch_size_is_clamped_to_the_measured_frame_cost(requested, per_frame_mb, free_mb):
+    per_frame = per_frame_mb * 1024**2
+    torch = SimpleNamespace(
+        cuda=SimpleNamespace(
+            reset_peak_memory_stats=Mock(),
+            memory_allocated=lambda _: 0,
+            max_memory_allocated=lambda _: per_frame,
+            mem_get_info=lambda _: (free_mb * 1024**2, 16000 * 1024**2),
+            empty_cache=Mock(),
+        ),
+        no_grad=nullcontext,
+    )
+    engine = SimpleNamespace(device="cuda:0", enhance=lambda image, outscale: image)
+    limit, measured = batch._fit_batch(engine, "frame", requested, 2, torch)
+    expected = max(1, min(requested, int((free_mb + per_frame_mb) * 1024**2 * 0.85 // per_frame)))
+    assert limit == expected
+    assert measured == pytest.approx(per_frame_mb)
+
+
+def test_batch_size_stays_requested_without_vram_telemetry():
+    torch = SimpleNamespace(cuda=SimpleNamespace(reset_peak_memory_stats=Mock()), no_grad=nullcontext)
+    engine = SimpleNamespace(device="cuda:0", enhance=Mock())
+    assert batch._fit_batch(engine, "frame", 8, 2, torch) == (8, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("height", "label"), [(4320, "8K"), (2160, "4K"), (1440, "2K"), (1080, "1080p"), (720, "720p"), (None, "upscaled")]
+)
+def test_resolution_label_follows_the_real_output_height(height, label):
+    assert tool.resolution_label(height) == label
+
+
+def test_output_name_is_the_upscaled_resolution_not_a_fixed_4K(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "video_info", lambda video: {"width": 1280, "height": 720})
+    assert tool.output_path(tmp_path / "941_1.mp4", tmp_path).name == "941_1_2K.mp4"
+    monkeypatch.setattr(tool, "video_info", lambda video: {"width": 1920, "height": 1080})
+    assert tool.output_path(tmp_path / "941_1.mp4", tmp_path).name == "941_1_4K.mp4"
+
+
+def test_legacy_4K_output_still_counts_as_complete(tmp_path, monkeypatch):
+    monkeypatch.setattr(tool, "video_info", lambda video: {"height": 720})
+    legacy = tmp_path / "941_1_4K.mp4"
+    legacy.write_bytes(b"old run")
+    assert tool.is_complete(tmp_path / "941_1.mp4", tmp_path)
+    legacy.write_bytes(b"")
+    assert not tool.is_complete(tmp_path / "941_1.mp4", tmp_path)
+
+
+def test_wrong_predicted_suffix_is_renamed_from_the_measured_height(tmp_path):
+    log_file = tmp_path / "run_log.txt"
+    output = tmp_path / "941_1_upscaled.mp4"
+    output.write_bytes(b"video")
+    renamed = tool.rename_to_actual_resolution(output, {"height": 1440}, log_file)
+    assert renamed.name == "941_1_2K.mp4" and renamed.is_file() and not output.exists()
+    assert "941_1_2K.mp4" in log_file.read_text(encoding="utf-8")
 
 
 @pytest.mark.parametrize(

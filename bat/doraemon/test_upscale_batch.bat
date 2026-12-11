@@ -29,7 +29,7 @@ mkdir "!RUN_DIR!" || goto :fail
 set "REPORT=!RUN_DIR!\benchmark_report.txt"
 set "SAMPLE=!RUN_DIR!\sample.mp4"
 >"!REPORT!" echo Source: "!SOURCE!"
->>"!REPORT!" echo Sample: first 10 seconds; batches: 1, 2, 4; started !DATE! !TIME!
+>>"!REPORT!" echo Sample: first 10 seconds; batches: 1, 2, 4, 6, 8, 16; started !DATE! !TIME!
 
 echo Creating a 10-second sample without re-encoding...
 "!FFMPEG!" -hide_banner -loglevel error -nostdin -n -i "!SOURCE!" -t 10 -map 0:v:0 -map 0:a:0 -c copy "!SAMPLE!" 2>>"!REPORT!"
@@ -40,7 +40,7 @@ if errorlevel 1 (
 )
 
 set "FAILED=0"
-for %%N in (1 2 4) do call :benchmark %%N
+for %%N in (1 2 4 6 8 16) do call :benchmark %%N
 echo.
 type "!REPORT!"
 echo.
@@ -63,7 +63,7 @@ set /a "ELAPSED=(TICKS-BEGIN+8640000)%%8640000, SEC=ELAPSED/100, FRAC=100+ELAPSE
 >>"!REPORT!" echo.
 >>"!REPORT!" echo ===== batch=!BATCH! exit=!RC! wall=!SEC!.!FRAC:~-2!s =====
 if exist "!OUT!\run_log.txt" (
-    findstr /L /C:"[GPU]" /C:"[VIDEO INFO]" /C:"[STAGE" /C:"[END]" /C:"[PROGRESS DONE]" /C:"[BATCH" /C:"[WARNING]" /C:"[ERROR]" "!OUT!\run_log.txt" >>"!REPORT!"
+    findstr /L /C:"[GPU]" /C:"[VIDEO INFO]" /C:"[STAGE" /C:"[END]" /C:"[PROGRESS DONE]" /C:"[BATCH" /C:"[VERIFY]" /C:"[WARNING]" /C:"[ERROR]" "!OUT!\run_log.txt" >>"!REPORT!"
 )
 if not "!RC!"=="0" set "FAILED=1"
 exit /b 0

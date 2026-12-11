@@ -1,0 +1,102 @@
+[2026-12-11 00:08:06] [upscale] ===== Real-ESRGAN RUN START (append log, resume completed videos) =====
+[2026-12-11 00:08:06] [upscale] [UPSCALE INFO] engine=Real-ESRGAN; model=realesr-animevideov3 (outscale=2); decode=ffmpeg -hwaccel cuda; encode=h264_nvenc
+[2026-12-11 00:08:11] [upscale] [GPU] CUDA device 0 = NVIDIA GeForce RTX 5060 Ti; torch=2.10.0+cu128
+[2026-12-11 00:08:11] [upscale] [INFO] Processing 1 explicit video(s) (--force)
+[2026-12-11 00:08:11] [upscale] [VIDEO 1/1] 生成视频.mp4
+[2026-12-11 00:08:11] [upscale] 
+[2026-12-11 00:08:11] [upscale] === Processing: 生成视频.mp4; source=2.7 MiB ===
+[2026-12-11 00:08:11] [upscale] [PATHS] output=C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.mp4; temporary workspace=C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频
+[2026-12-11 00:08:11] [upscale] [VIDEO INFO] resolution=1280x720; codec=h264; FPS=24.000; duration=15.07s; frames=~362
+[2026-12-11 00:08:11] [upscale] [STAGE 1/3] Extracting source frames with CUDA ffmpeg
+[2026-12-11 00:08:11] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -y -hwaccel cuda -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -q:v 2 C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames\frame_%06d.jpg
+[2026-12-11 00:08:11] [upscale] [PROCESS] PID=35836
+[2026-12-11 00:08:12] [upscale] [PROGRESS DONE] [EXTRACT] [###############-] 361/~362 frames
+[2026-12-11 00:08:12] [upscale] [END] exit=0; elapsed=0.6s
+[2026-12-11 00:08:12] [upscale] [EXTRACT DONE] 361 frames @ 24.000 fps; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0; batch=8)
+[2026-12-11 00:08:12] [upscale] [START] C:\Users\34696\miniconda3\envs\upscale\python.exe C:\Users\34696\Documents\zhouxk\creator-agent\scripts\upscale_batch.py 8 C:\to4k\Real-ESRGAN\inference_realesrgan.py -n realesr-animevideov3 --model_path C:\to4k\Real-ESRGAN\weights\2x_AniScale2S_Compact_i8_60K.pth -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames -o C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames --outscale 2 --tile 0 -g 0
+[2026-12-11 00:08:12] [upscale] [PROCESS] PID=26272
+[2026-12-11 00:08:24] [upscale] [BATCH] requested=8; device=cuda; frames=361
+[2026-12-11 00:09:14] [upscale] [BATCH DONE] frames=361; batch_limit=8; 7.22 frames/s; decode=2.1s infer=41.7s encode=5.8s; CUDA peak allocated=3685.6 MiB reserved=5640.0 MiB device=6793.8 MiB
+[2026-12-11 00:09:15] [upscale] [PROGRESS DONE] [INFERENCE] [################] 361/361 frames (100.0%); 5.71 frames/s; ETA=0s
+[2026-12-11 00:09:15] [upscale] [END] exit=0; elapsed=63.2s
+[2026-12-11 00:09:15] [upscale] [INFERENCE DONE] 361/361 frames; [STAGE 3/3] Encoding video and source audio
+[2026-12-11 00:09:15] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -progress pipe:1 -y -framerate 24.000000 -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames\frame_%06d_out.jpg -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -map 0:v:0 -map 1:a:0 -c:v h264_nvenc -preset slow -rc:v vbr_hq -cq:v 19 -b:v 0 -pix_fmt yuv420p C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.part.mp4
+[2026-12-11 00:09:15] [upscale] [PROCESS] PID=27852
+[2026-12-11 00:09:16] [upscale] [swscaler @ 000001cc800cafc0] deprecated pixel format used, make sure you did set range correctly
+[2026-12-11 00:09:16] [upscale] [h264_nvenc @ 000001cc8090b600] Specified rc mode is deprecated.
+[2026-12-11 00:09:16] [upscale] [h264_nvenc @ 000001cc8090b600] Use -rc constqp/cbr/vbr, -tune and -multipass instead.
+[2026-12-11 00:09:19] [upscale] [PROGRESS DONE] [ENCODE] [################] 361/361 frames; output=40.5 MiB
+[2026-12-11 00:09:19] [upscale] [END] exit=0; elapsed=3.7s
+[2026-12-11 00:09:19] [upscale] [SUCCESS] C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.mp4; size=40.5 MiB
+[2026-12-11 00:09:19] [upscale] [VERIFY] output=2560x1440; fps=24.000; frames=362; duration=15.09s
+[2026-12-11 00:09:21] [upscale] [CLEANUP] Removed temporary frames and partial output for 生成视频.mp4; source video retained
+[2026-12-11 00:09:21] [upscale] 
+[2026-12-11 00:09:21] [upscale] ===== ALL DONE (1 upscaled, 0 already existed) =====
+[2026-12-11 00:44:35] [upscale] ===== Real-ESRGAN RUN START (append log, resume completed videos) =====
+[2026-12-11 00:44:35] [upscale] [UPSCALE INFO] engine=Real-ESRGAN; model=realesr-animevideov3 (outscale=2); decode=ffmpeg -hwaccel cuda; encode=h264_nvenc
+[2026-12-11 00:44:40] [upscale] [GPU] CUDA device 0 = NVIDIA GeForce RTX 5060 Ti; torch=2.10.0+cu128
+[2026-12-11 00:44:40] [upscale] [INFO] Processing 1 explicit video(s) (--force)
+[2026-12-11 00:44:40] [upscale] [VIDEO 1/1] 生成视频.mp4
+[2026-12-11 00:44:40] [upscale] 
+[2026-12-11 00:44:40] [upscale] === Processing: 生成视频.mp4; source=2.7 MiB ===
+[2026-12-11 00:44:40] [upscale] [PATHS] output=C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.mp4; temporary workspace=C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频
+[2026-12-11 00:44:40] [upscale] [VIDEO INFO] resolution=1280x720; codec=h264; FPS=24.000; duration=15.07s; frames=~362
+[2026-12-11 00:44:40] [upscale] [STAGE 1/3] Extracting source frames with CUDA ffmpeg
+[2026-12-11 00:44:40] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -y -hwaccel cuda -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -q:v 2 C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames\frame_%06d.jpg
+[2026-12-11 00:44:40] [upscale] [PROCESS] PID=32484
+[2026-12-11 00:44:41] [upscale] [PROGRESS DONE] [EXTRACT] [###############-] 361/~362 frames
+[2026-12-11 00:44:41] [upscale] [END] exit=0; elapsed=0.7s
+[2026-12-11 00:44:41] [upscale] [EXTRACT DONE] 361 frames @ 24.000 fps; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0; batch=8)
+[2026-12-11 00:44:41] [upscale] [START] C:\Users\34696\miniconda3\envs\upscale\python.exe C:\Users\34696\Documents\zhouxk\creator-agent\scripts\upscale_batch.py 8 C:\to4k\Real-ESRGAN\inference_realesrgan.py -n realesr-animevideov3 --model_path C:\to4k\Real-ESRGAN\weights\2x_AniScale2S_Compact_i8_60K.pth -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames -o C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames --outscale 2 --tile 0 -g 0
+[2026-12-11 00:44:41] [upscale] [PROCESS] PID=5720
+[2026-12-11 00:44:53] [upscale] [BATCH] requested=8; auto_limit=8; device=cuda; frames=361; per_frame~456 MiB
+[2026-12-11 00:45:36] [upscale] [BATCH DONE] frames=361; batch_limit=8; 8.30 frames/s; decode=3.2s infer=42.6s encode=7.5s; CUDA peak allocated=3712.0 MiB reserved=5586.0 MiB device=6739.8 MiB
+[2026-12-11 00:45:37] [upscale] [PROGRESS DONE] [INFERENCE] [################] 361/361 frames (100.0%); 6.40 frames/s; ETA=0s
+[2026-12-11 00:45:37] [upscale] [END] exit=0; elapsed=56.4s
+[2026-12-11 00:45:37] [upscale] [INFERENCE DONE] 361/361 frames; [STAGE 3/3] Encoding video and source audio
+[2026-12-11 00:45:37] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -progress pipe:1 -y -framerate 24.000000 -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames\frame_%06d_out.jpg -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -map 0:v:0 -map 1:a:0 -c:v h264_nvenc -preset slow -rc:v vbr_hq -cq:v 19 -b:v 0 -pix_fmt yuv420p C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.part.mp4
+[2026-12-11 00:45:37] [upscale] [PROCESS] PID=34408
+[2026-12-11 00:45:37] [upscale] [swscaler @ 000001ef8742f6c0] deprecated pixel format used, make sure you did set range correctly
+[2026-12-11 00:45:37] [upscale] [h264_nvenc @ 000001ef87c8b8c0] Specified rc mode is deprecated.
+[2026-12-11 00:45:37] [upscale] [h264_nvenc @ 000001ef87c8b8c0] Use -rc constqp/cbr/vbr, -tune and -multipass instead.
+[2026-12-11 00:45:41] [upscale] [PROGRESS DONE] [ENCODE] [################] 361/361 frames; output=40.5 MiB
+[2026-12-11 00:45:41] [upscale] [END] exit=0; elapsed=3.7s
+[2026-12-11 00:45:41] [upscale] [SUCCESS] C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_4K.mp4; size=40.5 MiB
+[2026-12-11 00:45:41] [upscale] [VERIFY] output=2560x1440; fps=24.000; frames=362; duration=15.09s
+[2026-12-11 00:45:42] [upscale] [CLEANUP] Removed temporary frames and partial output for 生成视频.mp4; source video retained
+[2026-12-11 00:45:43] [upscale] 
+[2026-12-11 00:45:43] [upscale] ===== ALL DONE (1 upscaled, 0 already existed) =====
+[2026-12-11 07:25:55] [upscale] ===== Real-ESRGAN RUN START (append log, resume completed videos) =====
+[2026-12-11 07:25:55] [upscale] [UPSCALE INFO] engine=Real-ESRGAN; model=realesr-animevideov3 (outscale=2); decode=ffmpeg -hwaccel cuda; encode=h264_nvenc
+[2026-12-11 07:26:17] [upscale] [GPU] CUDA device 0 = NVIDIA GeForce RTX 5060 Ti; torch=2.10.0+cu128
+[2026-12-11 07:26:17] [upscale] [INFO] Processing 1 explicit video(s) (--force)
+[2026-12-11 07:26:17] [upscale] [VIDEO 1/1] 生成视频.mp4
+[2026-12-11 07:26:18] [upscale] 
+[2026-12-11 07:26:18] [upscale] === Processing: 生成视频.mp4; source=2.7 MiB ===
+[2026-12-11 07:26:18] [upscale] [PATHS] output=C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_2K.mp4; temporary workspace=C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频
+[2026-12-11 07:26:18] [upscale] [VIDEO INFO] resolution=1280x720; codec=h264; FPS=24.000; duration=15.07s; frames=~362
+[2026-12-11 07:26:18] [upscale] [STAGE 1/3] Extracting source frames with CUDA ffmpeg
+[2026-12-11 07:26:18] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -y -hwaccel cuda -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -q:v 2 C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames\frame_%06d.jpg
+[2026-12-11 07:26:18] [upscale] [PROCESS] PID=34772
+[2026-12-11 07:26:19] [upscale] [PROGRESS DONE] [EXTRACT] [###############-] 361/~362 frames
+[2026-12-11 07:26:19] [upscale] [END] exit=0; elapsed=1.0s
+[2026-12-11 07:26:19] [upscale] [EXTRACT DONE] 361 frames @ 24.000 fps; [STAGE 2/3] Real-ESRGAN 2x inference (CUDA device 0; batch=8)
+[2026-12-11 07:26:19] [upscale] [START] C:\Users\34696\miniconda3\envs\upscale\python.exe C:\Users\34696\Documents\zhouxk\creator-agent\scripts\upscale_batch.py 8 C:\to4k\Real-ESRGAN\inference_realesrgan.py -n realesr-animevideov3 --model_path C:\to4k\Real-ESRGAN\weights\2x_AniScale2S_Compact_i8_60K.pth -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\in_frames -o C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames --outscale 2 --tile 0 -g 0
+[2026-12-11 07:26:19] [upscale] [PROCESS] PID=11232
+[2026-12-11 07:26:59] [upscale] [BATCH] requested=8; auto_limit=8; device=cuda; frames=361; per_frame~456 MiB
+[2026-12-11 07:28:11] [upscale] [BATCH DONE] frames=361; batch_limit=8; 4.95 frames/s; decode=3.1s infer=71.8s encode=5.5s; CUDA peak allocated=3712.0 MiB reserved=5630.0 MiB device=6783.8 MiB
+[2026-12-11 07:28:12] [upscale] [PROGRESS DONE] [INFERENCE] [################] 361/361 frames (100.0%); 3.20 frames/s; ETA=0s
+[2026-12-11 07:28:12] [upscale] [END] exit=0; elapsed=112.8s
+[2026-12-11 07:28:12] [upscale] [INFERENCE DONE] 361/361 frames; [STAGE 3/3] Encoding video and source audio
+[2026-12-11 07:28:12] [upscale] [START] C:\to4k\Real-ESRGAN\ffmpeg.exe -hide_banner -loglevel warning -nostats -progress pipe:1 -y -framerate 24.000000 -i C:\Users\34696\Documents\zhouxk\creator-agent\.upscale_tmp\生成视频\out_frames\frame_%06d_out.jpg -i C:\Users\34696\Documents\zhouxk\creator-agent\生成视频.mp4 -map 0:v:0 -map 1:a:0 -c:v h264_nvenc -preset slow -rc:v vbr_hq -cq:v 19 -b:v 0 -pix_fmt yuv420p C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_2K.part.mp4
+[2026-12-11 07:28:12] [upscale] [PROCESS] PID=39736
+[2026-12-11 07:28:12] [upscale] [swscaler @ 0000027c81f65ec0] deprecated pixel format used, make sure you did set range correctly
+[2026-12-11 07:28:12] [upscale] [h264_nvenc @ 0000027c822db6c0] Specified rc mode is deprecated.
+[2026-12-11 07:28:12] [upscale] [h264_nvenc @ 0000027c822db6c0] Use -rc constqp/cbr/vbr, -tune and -multipass instead.
+[2026-12-11 07:28:16] [upscale] [PROGRESS DONE] [ENCODE] [################] 361/361 frames; output=40.5 MiB
+[2026-12-11 07:28:16] [upscale] [END] exit=0; elapsed=3.9s
+[2026-12-11 07:28:16] [upscale] [VERIFY] output=2560x1440; fps=24.000; frames=362; duration=15.09s
+[2026-12-11 07:28:16] [upscale] [SUCCESS] C:\Users\34696\Documents\zhouxk\creator-agent\生成视频_2K.mp4; size=40.5 MiB
+[2026-12-11 07:28:18] [upscale] [CLEANUP] Removed temporary frames and partial output for 生成视频.mp4; source video retained
+[2026-12-11 07:28:18] [upscale] 
+[2026-12-11 07:28:18] [upscale] ===== ALL DONE (1 upscaled, 0 already existed) =====

@@ -88,6 +88,22 @@ src/creator_agent/
 - **Video URLs expire** — collect then download immediately in the same sync run; don't queue URLs for later.
 - **Exception hierarchy**: `CreatorAgentError` → `{Collector,Downloader,Storage,Repository}Error`. Selector-not-found is NOT retried; nav/download timeouts retry 3× with exponential backoff.
 
+## Upscale pipeline (scripts/upscale_tool.py + upscale_batch.py)
+
+- **`--batch-size` is an upper bound.** `_fit_batch` probes one frame, measures per-frame VRAM (~456 MiB
+  at 720p on the 2x compact model) and clamps the batch, so a 4K source picks a smaller batch instead of
+  OOMing. Default is 8; `UPSCALE_BATCH_SIZE` overrides it.
+- **Never expose batch 32+.** It fits 16 here (11 GiB reserved) but 32 exhausts device memory and wedges
+  the CUDA driver — the process spins and later runs starve. Recover with `Stop-Process`.
+- **Frame I/O overlaps inference**: decode/ahead and JPEG encode run on a second thread pool inside
+  `_upscale_frames`; keeping that overlap is worth ~18% throughput.
+- **Encode rate comes from the probed source fps.** A hardcoded `-r 30` silently turned a 24 fps source
+  into 10 s of audio over 8 s of video.
+- **No ffprobe ships with the Real-ESRGAN bundle** (`C:\to4k\Real-ESRGAN` has ffmpeg only), so
+  `video_info()` falls back to parsing the `ffmpeg -i` banner. Don't assume ffprobe exists.
+- **`run_logged()` treats `\r\n` as a line break.** A bare `\r` is still a progress refresh; getting this
+  wrong silently demotes every child-process diagnostic line to a transient status line.
+
 ## Stable contracts (don't break these casually)
 
 `CollectFilter`, `CollectedVideo`, and `Collector.collect(...)` are the seams Phase 2 modules build on. Changing their signatures blocks parallel development — treat as API.

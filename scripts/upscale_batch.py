@@ -12,7 +12,9 @@ from copy import copy
 from pathlib import Path
 from threading import Barrier, BrokenBarrierError
 
-BATCH_SIZES = (1, 2, 4)
+# 32 was measured to wedge the driver on a 16 GB card (device memory exhausted,
+# process spinning), so the largest offered size stays at 16.
+BATCH_SIZES = (1, 2, 4, 6, 8, 16)
 BATCH_UNSUPPORTED = 78
 
 
@@ -118,6 +120,32 @@ def _enhance_batch(engine, images, outscale: float, pool: ThreadPoolExecutor, to
     return [job.result() for job in jobs]
 
 
+def _fit_batch(engine, sample, requested: int, outscale: float, torch) -> tuple[int, float]:
+    """Size the batch from measured per-frame VRAM instead of a fixed number.
+
+    A 4K source frame costs roughly four times a 720p frame, so a batch size that
+    is safe for one source can exhaust the card for another. One probe frame is
+    measured first, then the request is clamped to the free memory.
+    """
+    if requested <= 1:
+        return requested, 0.0
+    try:
+        torch.cuda.reset_peak_memory_stats(engine.device)
+        before = torch.cuda.memory_allocated(engine.device)
+        with torch.no_grad():
+            engine.enhance(sample, outscale=outscale)
+        per_frame = max(torch.cuda.max_memory_allocated(engine.device) - before, 1)
+        free, _ = torch.cuda.mem_get_info(engine.device)
+    except (RuntimeError, AttributeError, TypeError, MemoryError):
+        return requested, 0.0
+    torch.cuda.empty_cache()
+    torch.cuda.reset_peak_memory_stats(engine.device)
+    # The probe's own allocation is releasable, so it counts towards headroom.
+    headroom = free + per_frame
+    fitted = int(headroom * 0.85 // per_frame)
+    return max(1, min(requested, fitted)), per_frame / 1024**2
+
+
 def _upscale_frames(engine, input_dir: Path, output_dir: Path, requested: int, outscale: float) -> None:
     import cv2
     import numpy as np
@@ -126,56 +154,122 @@ def _upscale_frames(engine, input_dir: Path, output_dir: Path, requested: int, o
     if torch.device(engine.device).type != "cuda":
         raise RuntimeError("Batch Real-ESRGAN requires a CUDA model")
     frames = sorted(input_dir.glob("frame_*.jpg"))
-    torch.cuda.reset_peak_memory_stats(engine.device)
-    print(f"[BATCH] requested={requested}; device={engine.device}; frames={len(frames)}", flush=True)
+    if not frames:
+        print(f"[BATCH] requested={requested}; device={engine.device}; frames=0", flush=True)
+        return
     started = time.monotonic()
     offset = 0
-    limit = requested
-    with ThreadPoolExecutor(max_workers=requested) as pool:
-        while offset < len(frames):
-            paths = frames[offset : offset + limit]
-            images = []
-            for path in paths:
-                img = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
-                if img is None:
-                    raise RuntimeError(f"Cannot decode frame: {path}")
-                images.append(img)
-            smaller = 0
-            try:
-                outputs = _enhance_batch(engine, images, outscale, pool, torch)
-            except UnsupportedBatchError as exc:
-                print(f"[WARNING] {exc}; continuing with single-frame CUDA inference", flush=True)
-                limit = 1
-                continue
-            except torch.cuda.OutOfMemoryError:
-                if len(paths) == 1:
-                    raise
-                smaller = limit // 2
-            if smaller:
-                gc.collect()
-                torch.cuda.empty_cache()
-                print(f"[WARNING] CUDA out of memory at batch={len(paths)}; retrying with batch={smaller}", flush=True)
-                limit = smaller
-                continue
-            for path, image in zip(paths, outputs):
-                ok, jpeg = cv2.imencode(".jpg", image)
-                if not ok:
-                    raise RuntimeError(f"Cannot encode upscaled frame: {path}")
-                (output_dir / f"{path.stem}_out.jpg").write_bytes(jpeg.tobytes())
-            offset += len(paths)
-            del outputs
+    decode_time = infer_time = encode_time = 0.0
+    peak_device = 0.0
+
+    def decode(paths):
+        images = []
+        for path in paths:
+            img = cv2.imdecode(np.frombuffer(path.read_bytes(), dtype=np.uint8), cv2.IMREAD_UNCHANGED)
+            if img is None:
+                raise RuntimeError(f"Cannot decode frame: {path}")
+            images.append(img)
+        return images
+
+    def save(paths, outputs):
+        for path, image in zip(paths, outputs):
+            ok, jpeg = cv2.imencode(".jpg", image)
+            if not ok:
+                raise RuntimeError(f"Cannot encode upscaled frame: {path}")
+            (output_dir / f"{path.stem}_out.jpg").write_bytes(jpeg.tobytes())
+
+    def timed(task, *args):
+        mark = time.monotonic()
+        value = task(*args)
+        return value, time.monotonic() - mark
+
+    limit, per_frame = _fit_batch(engine, decode(frames[:1])[0], requested, outscale, torch)
+    print(
+        f"[BATCH] requested={requested}; auto_limit={limit}; device={engine.device}; frames={len(frames)}; "
+        f"per_frame~{per_frame:.0f} MiB",
+        flush=True,
+    )
+
+    # Frame I/O runs on a second pool so decoding the next batch and encoding the
+    # previous one overlap the CUDA forward pass instead of serializing around it.
+    io = ThreadPoolExecutor(max_workers=2)
+    queued_decode = None
+    queued_save = None
+    try:
+        with ThreadPoolExecutor(max_workers=requested) as pool:
+            while offset < len(frames):
+                paths = frames[offset : offset + limit]
+                if queued_decode is not None:
+                    images, spent = queued_decode.result()
+                    queued_decode = None
+                else:
+                    images, spent = timed(decode, paths)
+                decode_time += spent
+                next_offset = offset + len(paths)
+                if next_offset < len(frames):
+                    queued_decode = io.submit(timed, decode, frames[next_offset : next_offset + limit])
+                smaller = 0
+                try:
+                    mark = time.monotonic()
+                    outputs = _enhance_batch(engine, images, outscale, pool, torch)
+                    infer_time += time.monotonic() - mark
+                except UnsupportedBatchError as exc:
+                    print(f"[WARNING] {exc}; continuing with single-frame CUDA inference", flush=True)
+                    limit = 1
+                    queued_decode = None
+                    continue
+                except RuntimeError as exc:
+                    # Driver-level OOM surfaces as a plain RuntimeError, not the
+                    # caching allocator's OutOfMemoryError subclass.
+                    message = str(exc).lower()
+                    if not isinstance(exc, torch.cuda.OutOfMemoryError) and not (
+                        "out of memory" in message or "oom" in message
+                    ):
+                        raise
+                    if len(paths) == 1:
+                        raise
+                    smaller = limit // 2
+                if smaller:
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    print(
+                        f"[WARNING] CUDA out of memory at batch={len(paths)}; retrying with batch={smaller}", flush=True
+                    )
+                    limit = smaller
+                    queued_decode = None
+                    continue
+                if queued_save is not None:
+                    encode_time += queued_save.result()[1]
+                    queued_save = None
+                queued_save = io.submit(timed, save, paths, outputs)
+                # Device-wide usage includes other processes, so it bounds real headroom.
+                try:
+                    free, total_bytes = torch.cuda.mem_get_info(engine.device)
+                    peak_device = max(peak_device, (total_bytes - free) / 1024**2)
+                except (AttributeError, RuntimeError, TypeError):
+                    pass
+                offset += len(paths)
+                del outputs
+            if queued_save is not None:
+                encode_time += queued_save.result()[1]
+                queued_save = None
+    finally:
+        io.shutdown(wait=True)
 
     elapsed = max(time.monotonic() - started, 0.001)
     peak = torch.cuda.max_memory_allocated(engine.device) / 1024**2
+    reserved = torch.cuda.max_memory_reserved(engine.device) / 1024**2
     print(
-        f"[BATCH DONE] frames={offset}; batch_limit={limit}; {offset / elapsed:.2f} frames/s; CUDA peak={peak:.1f} MiB",
+        f"[BATCH DONE] frames={offset}; batch_limit={limit}; {offset / elapsed:.2f} frames/s; "
+        f"decode={decode_time:.1f}s infer={infer_time:.1f}s encode={encode_time:.1f}s; "
+        f"CUDA peak allocated={peak:.1f} MiB reserved={reserved:.1f} MiB device={peak_device:.1f} MiB",
         flush=True,
     )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("batch_size", type=int, choices=BATCH_SIZES[1:])
+    parser.add_argument("batch_size", type=int, choices=BATCH_SIZES)
     parser.add_argument("script", type=Path)
     parser.add_argument("engine_args", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
