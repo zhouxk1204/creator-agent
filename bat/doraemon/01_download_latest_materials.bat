@@ -3,9 +3,10 @@ setlocal DisableDelayedExpansion
 chcp 65001 >nul
 REM Video stages enabled by default; set to 0 for materials-only mode.
 set "DOWNLOAD_VIDEO=1"
-REM Upscale (3/3) is OFF for now: split clips are kept for checking the ends.
-REM Set back to 1 to run Real-ESRGAN again (0 = download + split only).
+REM Set to 0 to keep the split clips without running Real-ESRGAN.
 set "UPSCALE_VIDEO=1"
+if not defined UPSCALE_BATCH_SIZE set "UPSCALE_BATCH_SIZE=8"
+set "CREATOR_AGENT_LIVE_PROGRESS=1"
 REM Splitting (2/3) locates each story end with the reference card stills
 REM assets\end1.jpg / end2.jpg first (prints the similarity and cuts on the
 REM matched frame), and only falls back to black frames; --no-end-ref disables it.
@@ -28,6 +29,11 @@ echo.
 echo  Enter = resume unfinished task, otherwise latest aired episode.
 echo  DOWNLOAD_VIDEO=%DOWNLOAD_VIDEO% ^(0 = materials only, 1 = full pipeline^)
 echo  UPSCALE_VIDEO=%UPSCALE_VIDEO% ^(0 = split clips only, 1 = also Real-ESRGAN^)
+if not "%DOWNLOAD_VIDEO%"=="0" if not "%UPSCALE_VIDEO%"=="0" (
+    setlocal EnableDelayedExpansion
+    echo  UPSCALE_BATCH_SIZE=!UPSCALE_BATCH_SIZE! ^(CUDA batch limit; reduced if VRAM is low^)
+    endlocal
+)
 echo  Or type an episode number for story info only.
 echo  --latest = start latest instead of resuming a saved task.
 echo  Synopsis translation runs later in bat\doraemon_legacy\06_correct_subtitles.bat.
