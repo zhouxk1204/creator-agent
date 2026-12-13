@@ -21,7 +21,7 @@ from creator_agent.subtitle_extractor.crop import (
 from creator_agent.subtitle_extractor.detection import DetectionConfig, DetectionError
 from creator_agent.subtitle_extractor.extraction import ExtractionConfig, ExtractionError
 from creator_agent.subtitle_extractor.grouping import GroupingConfig, GroupingError
-from creator_agent.subtitle_extractor.ocr import OcrError, create_ocr_engine, parse_renderings
+from creator_agent.subtitle_extractor.ocr import OcrCache, OcrError, create_ocr_engine, parse_renderings
 from creator_agent.subtitle_extractor.reprocess import analyze_crops
 from creator_agent.subtitle_extractor.timeline import VideoAnalysisError
 
@@ -215,6 +215,30 @@ def main(
             help="Keep only subtitle styles that dominate the episode; drops one-off signs and logos from the SRT.",
         ),
     ] = True,
+    color_check: Annotated[
+        bool,
+        typer.Option(
+            "--color-check/--no-color-check",
+            help="Only accept a detected line when its strokes carry the caption outline colour "
+            "(white glyphs with a blue outline). Removes credits and background text.",
+        ),
+    ] = False,
+    crops_dir: Annotated[
+        Path | None,
+        typer.Option(
+            "--crops-dir",
+            help="Where the per-frame crops go (default: <output>/crops). Point it at the materials "
+            "folder to keep the frame material next to the video instead of inside the task folder.",
+        ),
+    ] = None,
+    ocr_cache: Annotated[
+        Path | None,
+        typer.Option(
+            "--ocr-cache",
+            help="Per-frame OCR cache file. Re-runs read earlier readings for unchanged frames "
+            "instead of recognising them again.",
+        ),
+    ] = None,
 ) -> None:
     """Decode every frame, index PTS, and optionally crop the subtitle region."""
     if input_path is None and from_crops is None:
@@ -283,7 +307,7 @@ def main(
             raise typer.BadParameter(str(exc)) from exc
         try:
             extraction_config = ExtractionConfig(
-                detection=DetectionConfig(threshold=detection_threshold),
+                detection=DetectionConfig(threshold=detection_threshold, color_check=color_check),
                 grouping=GroupingConfig(
                     similarity_threshold=similarity_threshold,
                     max_missing_frames=max_missing_frames,
@@ -317,6 +341,14 @@ def main(
             except OcrError as exc:
                 typer.echo(f"OCR unavailable: {exc}", err=True)
                 raise typer.Exit(1) from exc
+    cache = (
+        OcrCache(
+            ocr_cache,
+            signature=f"{ocr_engine}|{ocr_language}|{ocr_device}|{ocr_renderings}|{ocr_retry_confidence}",
+        )
+        if ocr_cache is not None and engine is not None
+        else None
+    )
     if from_crops is not None:
         if extraction_config is None:
             raise typer.BadParameter("--from-crops needs --ocr: it only re-runs detection, grouping and OCR")
@@ -334,6 +366,8 @@ def main(
                 output_dir=target,
                 extraction_config=extraction_config,
                 ocr_engine=engine,
+                crops_folder=crops_dir,
+                ocr_cache=cache,
                 on_progress=crop_update,
             )
             bar.done()
@@ -367,6 +401,8 @@ def main(
             crop_config=crop_config,
             extraction_config=extraction_config,
             ocr_engine=engine,
+            crops_dir=crops_dir,
+            ocr_cache=cache,
             on_progress=update,
         )
         bar.done()
@@ -385,7 +421,10 @@ def main(
             f"{region['width']}x{region['height']} -> {crop_info['output_width']}x{crop_info['output_height']}, "
             f"variants: {', '.join(crop_info['variants']) or 'none'}"
         )
-        echo(f"Crops: {result.output_dir / 'crops'} | Config: crop_config.json | Preview: crop_preview.jpg")
+        echo(
+            f"Crops: {crops_dir or (result.output_dir / 'crops')} | "
+            "Config: crop_config.json | Preview: crop_preview.jpg"
+        )
     extraction = info.get("extraction")
     if extraction:
         echo(
@@ -395,6 +434,8 @@ def main(
             f"{extraction['ocr_calls']} OCR calls"
         )
         echo(f"SRT: {result.output_dir / 'result.srt'} | Groups: groups/groups.json")
+        if cache is not None:
+            echo(f"OCR cache: {cache.summary()} ({ocr_cache})")
     anomalies = info["anomaly_counts"]
     if anomalies:
         echo(f"Timing/decode notices: {sum(anomalies.values())} ({anomalies})")

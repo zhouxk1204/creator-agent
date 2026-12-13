@@ -80,6 +80,44 @@ def test_detector_threshold_is_configurable():
     assert not detect_subtitle(crop, strict).has_subtitle
 
 
+def make_caption_frame(fill: tuple[int, int, int], outline: tuple[int, int, int]) -> Image.Image:
+    """One line of glyphs with a distinct fill and outline colour."""
+    image = np.full((FRAME_SIZE[1], FRAME_SIZE[0], 3), 40, np.uint8)
+    for thickness, colour in ((6, outline), (2, fill)):
+        cv2.putText(
+            image, "A A A A", (60, FRAME_SIZE[1] - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.2, colour, thickness, cv2.LINE_AA
+        )
+    return Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+
+
+def test_colour_check_reads_blue_glyphs_inside_a_white_outline():
+    # BGR: blue fill (the doraemon batch look) inside a white outline.
+    crop = crop_of(make_caption_frame(fill=(196, 140, 40), outline=(255, 255, 255)))
+    coloured = detect_subtitle(crop, DetectionConfig(color_check=True))
+    assert coloured.has_subtitle and coloured.mask is not None
+    assert not detect_subtitle(crop_of(make_frame()), DetectionConfig(color_check=True)).has_subtitle
+
+
+def test_colour_check_rejects_bright_text_without_the_caption_colours():
+    # White credits lettering on a bright band: the brightness pass accepts it,
+    # the caption colour pair does not, and no bbox survives for a rescue.
+    crop = crop_of(make_frame("AAAAA"))
+    bright = detect_subtitle(crop, DetectionConfig(color_check=False))
+    coloured = detect_subtitle(crop, DetectionConfig(color_check=True))
+    assert bright.has_subtitle
+    assert not coloured.has_subtitle
+    assert coloured.bbox is None and coloured.mask is None and coloured.score == 0.0
+
+
+def test_colour_check_bounds_are_validated():
+    with pytest.raises(DetectionError, match="hue"):
+        DetectionConfig(color_hue_min=120, color_hue_max=100)
+    with pytest.raises(DetectionError, match="inverted"):
+        DetectionConfig(color_fill_min_value=250, color_fill_max_value=200)
+    with pytest.raises(DetectionError, match="radius"):
+        DetectionConfig(color_outline_radius=0)
+
+
 def test_detection_weights_must_sum_to_one():
     with pytest.raises(DetectionError, match="weights"):
         DetectionConfig(bright_weight=0.8, density_weight=0.5, component_weight=0.2)

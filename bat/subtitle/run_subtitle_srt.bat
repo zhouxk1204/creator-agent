@@ -21,13 +21,27 @@ rem No argument: the videos are the OCR-sized copies of the current batch, i.e.
 rem every *_ocr.mp4 inside the folder recorded in logs\.last_doraemon_materials
 rem (the desktop doraemon materials folder); one task per file. When that folder
 rem is recorded but holds no *_ocr.mp4, this falls back to demo.mp4.
-rem Output root = the same recorded folder; falls back to output\ when absent.
-rem Runtime: about 3-4x the video length ^(decode + OCR^); a 10 min episode
-rem takes roughly 35-45 min on a normal PC.
 rem
-rem Self-provisioning: if uv, PyAV, OpenCV, PaddlePaddle, PaddleOCR or the CLI
-rem entry is missing, this file installs it automatically and then runs. It
-rem does not pause on success, so it can run unattended.
+rem Layout for one video ^(all next to the video, i.e. the materials folder^):
+rem   <name>_srt[N]\    task: result.srt, groups\, ocr\, analysis.log ^(N only when
+rem                     the plain <name>_srt folder is already taken^)
+rem   <name>_crops\     every cropped frame as PNG ^(the frame material to check^)
+rem   <name>_cache.jsonl  per-frame OCR readings, reused by the next run
+rem
+rem Captions in this batch are blue glyphs inside a white outline, so detection is
+rem driven by that colour pair ^(--color-check^) instead of by brightness, and the
+rem episode-wide style filter is off ^(--no-style-filter^): a real line is never
+rem dropped because its box happened to sit a few pixels elsewhere.
+rem
+rem Re-running: when the crops and the frame index of this video already exist,
+rem the script skips decoding and cropping and reuses both, so a retry only
+rem re-runs detect + group + OCR. The OCR cache removes the recognition work for
+rem frames that were already read. A retry therefore takes a few minutes instead
+rem of the ~25-30 min a 10 min episode needs on a normal PC from scratch.
+rem
+rem Self-provisioning: if uv, PyAV, OpenCV, PaddlePaddle or the CLI entry is
+rem missing, this file installs it automatically and then runs. It does not pause
+rem on success, so it can run unattended.
 rem ---------------------------------------------------------------------------
 
 call "%~dp0..\_bootstrap.bat"
@@ -176,13 +190,23 @@ goto :summary
 rem ---------------------------------------------------------------------------
 rem :one  <input video> [<explicit output dir>]
 rem
-rem One extraction task: resolve the output folder, reuse crops when present,
-rem run stages 0-5, copy the log, print the summary. Sets FAILED on any error.
+rem One extraction task. Everything for one video sits in the materials folder:
+rem   <stem>_crops           every cropped frame, kept for checking and reruns
+rem   <stem>_ocr_cache.jsonl OCR readings, so a rerun skips recognition
+rem   <stem>_srt             the task (result.srt, groups, ocr, analysis.log)
+rem
+rem When the crops and the frame index already exist the run reuses them, so a
+rem retry only re-runs detect + group + OCR. Each run still writes to a new
+rem <stem>_srt[N] folder: no earlier result is ever overwritten.
 rem ---------------------------------------------------------------------------
 :one
 set "INPUT=%~1"
 set "EXPLICIT_OUT=%~2"
-set "REUSE="
+set "SUBT_TASK="
+set "SUBT_CROPS="
+set "SUBT_CACHE="
+set "SUBT_REUSE="
+set "SUBT_MODE="
 if not exist "%INPUT%" (
     echo.
     echo [X] Input video not found: %INPUT%
@@ -191,36 +215,47 @@ if not exist "%INPUT%" (
 )
 for %%I in ("%INPUT%") do set "STEM=%%~nI"
 
-set "OUTDIR=%EXPLICIT_OUT%"
-if "%OUTDIR%"=="" if defined MAT if exist "%MAT%\." set "OUTDIR=%MAT%\%STEM%_srt"
-if "%OUTDIR%"=="" set "OUTDIR=%REPO_ROOT%\output\%STEM%_srt"
-
-rem If this video was cropped before, reuse the crops: only detection, grouping,
-rem OCR and SRT run again, so a retry takes minutes instead of a full decode.
-if exist "%OUTDIR%\crops\crop_config.json" set "REUSE=%OUTDIR%"
-if not defined REUSE goto :one_plan_fresh
-set "OUTDIR=%REUSE%_ocr"
-set "N=1"
-:one_pick_reuse
-if not exist "%OUTDIR%" goto :one_plan_reuse
-set /a N+=1
-set "OUTDIR=%REUSE%_ocr%N%"
-goto :one_pick_reuse
-:one_plan_reuse
-set "MODE=Reuse crops (%REUSE%\crops): detect + group + OCR only"
-goto :one_plan_done
-
-:one_plan_fresh
-if exist "%OUTDIR%" (
+rem -- Folder arithmetic lives in scripts\subtitle_task_paths.py, not in cmd:
+rem    it numbers the task folder, finds the newest folder that can drive a
+rem    crop-reuse run, and keeps crops + OCR cache beside the video batch.
+if defined EXPLICIT_OUT goto :one_paths_explicit
+"%PY%" "%REPO_ROOT%\scripts\subtitle_task_paths.py" --video "%INPUT%" --material "%MAT%" --output-root "%REPO_ROOT%\output" > "%TEMP%\subtitle_paths.txt" 2>nul
+if errorlevel 1 (
     echo.
-    echo [X] Output already exists: %OUTDIR%
-    echo     The tool never overwrites a task. Use a new folder, for example:
-    echo         %~nx0 "%INPUT%" %LANG% output\%STEM%_srt2
+    echo [X] Could not resolve the task folders: scripts\subtitle_task_paths.py failed.
     set /a FAILED+=1
     exit /b 1
 )
-set "MODE=Full run: decode + crop + detect + group + OCR"
-:one_plan_done
+for /f "usebackq tokens=1,* delims==" %%A in ("%TEMP%\subtitle_paths.txt") do set "SUBT_%%A=%%B"
+if not defined SUBT_TASK (
+    echo.
+    echo [X] Could not resolve the task folders: scripts\subtitle_task_paths.py printed no TASK.
+    set /a FAILED+=1
+    exit /b 1
+)
+goto :one_paths_done
+
+:one_paths_explicit
+set "SUBT_TASK=%EXPLICIT_OUT%"
+set "SUBT_CROPS=%EXPLICIT_OUT%_crops"
+set "SUBT_CACHE=%EXPLICIT_OUT%_cache.jsonl"
+set "SUBT_REUSE="
+set "SUBT_MODE=full"
+if exist "%SUBT_TASK%" (
+    echo.
+    echo [X] Output already exists: %SUBT_TASK%
+    echo     The tool never overwrites a task. Use a new folder, for example:
+    echo         %~nx0 "%INPUT%" %LANG% "%EXPLICIT_OUT%2"
+    set /a FAILED+=1
+    exit /b 1
+)
+
+:one_paths_done
+if "%SUBT_MODE%"=="reuse" (
+    set "MODE=Reuse crops (%SUBT_CROPS%): detect + group + OCR only"
+) else (
+    set "MODE=Full run: decode + crop + detect + group + OCR"
+)
 
 if not exist "%REPO_ROOT%\logs" mkdir "%REPO_ROOT%\logs"
 set "N=0"
@@ -235,7 +270,9 @@ goto :one_picklog
 echo.
 echo [2/4] Task configuration
 echo       input      : %INPUT%
-echo       output     : %OUTDIR%
+echo       output     : %SUBT_TASK%
+echo       crops      : %SUBT_CROPS%
+echo       ocr cache  : %SUBT_CACHE%
 echo       OCR lang   : %LANG%
 echo       log copy   : %LOG%
 echo       mode       : %MODE%
@@ -246,15 +283,15 @@ echo       One live progress line: frames / total, elapsed, percent.
 echo       Do not close this window.
 echo.
 
-if defined REUSE (
-    "%EXE%" --from-crops "%REUSE%" --output "%OUTDIR%" --ocr-language "%LANG%"
+if defined SUBT_REUSE (
+    "%EXE%" --from-crops "%SUBT_REUSE%" --crops-dir "%SUBT_CROPS%" --output "%SUBT_TASK%" --ocr-language "%LANG%" --color-check --no-style-filter --ocr-cache "%SUBT_CACHE%"
 ) else (
-    "%EXE%" --input "%INPUT%" --output "%OUTDIR%" --no-save-frames --ocr-language "%LANG%" --crop-variants none
+    "%EXE%" --input "%INPUT%" --output "%SUBT_TASK%" --crops-dir "%SUBT_CROPS%" --no-save-frames --ocr-language "%LANG%" --crop-variants none --color-check --no-style-filter --ocr-cache "%SUBT_CACHE%"
 )
 set "RC=%ERRORLEVEL%"
 
-if exist "%OUTDIR%\analysis.log" (
-    copy /y "%OUTDIR%\analysis.log" "%LOG%" >nul
+if exist "%SUBT_TASK%\analysis.log" (
+    copy /y "%SUBT_TASK%\analysis.log" "%LOG%" >nul
 ) else (
     echo [i] analysis.log was not created - the task stopped before decoding.
 )
@@ -262,22 +299,23 @@ if exist "%OUTDIR%\analysis.log" (
 if not "%RC%"=="0" (
     echo.
     echo [X] Extraction failed ^(exit code %RC%^).
-    if exist "%OUTDIR%\task_status.json" (
+    if exist "%SUBT_TASK%\task_status.json" (
         echo     task_status.json:
-        type "%OUTDIR%\task_status.json"
+        type "%SUBT_TASK%\task_status.json"
     )
-    echo     Full log: %OUTDIR%\analysis.log
+    echo     Full log: %SUBT_TASK%\analysis.log
     set /a FAILED+=1
     exit /b %RC%
 )
 
 echo.
 echo [4/4] Reading the result summary...
-"%PY%" "%REPO_ROOT%\scripts\subtitle_srt_report.py" "%OUTDIR%"
+"%PY%" "%REPO_ROOT%\scripts\subtitle_srt_report.py" "%SUBT_TASK%"
 if errorlevel 1 goto :one_failed
 
 echo.
-echo Done. SRT: %OUTDIR%\result.srt
+echo Done. SRT: %SUBT_TASK%\result.srt
+echo Frames: %SUBT_CROPS%
 echo Log copy: %LOG%
 echo Audit: open groups\groups.json ^(in_srt + OCR readings per group^).
 exit /b 0

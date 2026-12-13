@@ -68,6 +68,22 @@ class DetectionConfig:
     bright_weight: float = 0.50
     density_weight: float = 0.30
     component_weight: float = 0.20
+    # Some shows hard-code one caption look: a blue glyph fill inside a white
+    # outline. That colour pair is a far better cue than brightness — white
+    # credits lettering and background signs score zero on it, while thin
+    # captions over a bright scene are found even when the top-hat pass sees
+    # nothing. With this on, the colour pass *is* the detector.
+    color_check: bool = False
+    color_hue_min: int = 88
+    color_hue_max: int = 120
+    color_fill_min_saturation: int = 110
+    color_fill_min_value: int = 110
+    color_fill_max_value: int = 240
+    color_outline_max_saturation: int = 65
+    color_outline_min_value: int = 225
+    color_outline_radius: int = 2
+    color_min_coverage: float = 0.02
+    color_min_components: int = 2
 
     def __post_init__(self) -> None:
         for name in ("threshold", "bright_reference", "density_reference", "component_reference"):
@@ -87,6 +103,26 @@ class DetectionConfig:
             raise DetectionError("detection coverage gate must be within 0..1")
         if not math.isfinite(self.small_coverage_gate) or not 0.0 <= self.small_coverage_gate < self.coverage_gate:
             raise DetectionError("detection small coverage gate must be below the coverage gate")
+        if not 0 <= self.color_hue_min < self.color_hue_max <= 179:
+            raise DetectionError("detection colour hue bounds must satisfy 0 <= min < max <= 179")
+        for name in (
+            "color_fill_min_saturation",
+            "color_fill_min_value",
+            "color_fill_max_value",
+            "color_outline_max_saturation",
+            "color_outline_min_value",
+        ):
+            value = getattr(self, name)
+            if not 0 <= value <= 255:
+                raise DetectionError(f"detection {name} must be within 0..255")
+        if self.color_fill_min_value >= self.color_fill_max_value:
+            raise DetectionError("detection caption fill value bounds are inverted")
+        if self.color_outline_radius < 1:
+            raise DetectionError("detection caption outline radius must be at least 1 pixel")
+        if not math.isfinite(self.color_min_coverage) or not 0.0 <= self.color_min_coverage <= 1.0:
+            raise DetectionError("detection caption coverage gate must be within 0..1")
+        if self.color_min_components < 1:
+            raise DetectionError("detection caption component gate must be at least 1")
 
     @property
     def enabled(self) -> bool:
@@ -274,6 +310,90 @@ def _contrast_detection(image: np.ndarray, gray: np.ndarray, config: DetectionCo
     return best
 
 
+def caption_color_masks(image: np.ndarray, config: DetectionConfig) -> tuple[np.ndarray, np.ndarray]:
+    """Split the crop into caption fill and caption outline pixels.
+
+    Only the fill pixels that touch an outline pixel are kept, so a large blue
+    object elsewhere in the scene is not mistaken for a glyph.
+    """
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    hue, saturation, value = hsv[..., 0], hsv[..., 1], hsv[..., 2]
+    fill = (
+        (hue >= config.color_hue_min)
+        & (hue <= config.color_hue_max)
+        & (saturation >= config.color_fill_min_saturation)
+        & (value >= config.color_fill_min_value)
+        & (value <= config.color_fill_max_value)
+    )
+    outline = (saturation <= config.color_outline_max_saturation) & (value >= config.color_outline_min_value)
+    radius = config.color_outline_radius
+    kernel = np.ones((2 * radius + 1, 2 * radius + 1), np.uint8)
+    touching = cv2.bitwise_and(
+        fill.astype(np.uint8) * 255,
+        cv2.dilate(outline.astype(np.uint8) * 255, kernel),
+    )
+    return cv2.morphologyEx(touching, cv2.MORPH_OPEN, np.ones((2, 2), np.uint8)), outline.astype(np.uint8) * 255
+
+
+def _color_components(mask: np.ndarray) -> tuple[list[Component], np.ndarray]:
+    """Glyph-sized components of the caption-fill mask."""
+    height, width = mask.shape
+    total, labels, stats, centroids = cv2.connectedComponentsWithStats(mask, 8)
+    components: list[Component] = []
+    for index in range(1, total):
+        left, top, box_width, box_height, area = stats[index]
+        if area < 20 or box_height < 8 or box_height > 0.62 * height:
+            continue
+        if box_width > 0.75 * width or box_width / max(1, box_height) > 12:
+            continue
+        components.append(
+            (int(left), int(top), int(box_width), int(box_height), float(centroids[index][1]), int(index))
+        )
+    return components, labels
+
+
+def _color_detection(image: np.ndarray, config: DetectionConfig) -> FrameDetection | None:
+    """Caption found by its fill/outline colour pair, not by brightness."""
+    mask, _ = caption_color_masks(image, config)
+    components, labels = _color_components(mask)
+    if not components:
+        return None
+    height, width = mask.shape
+    clusters = _band_clusters(components, tolerance=max(6.0, config.band_tolerance_ratio * height))
+    best: FrameDetection | None = None
+    best_score = 0.0
+    for cluster in clusters:
+        for run in _horizontal_runs(cluster, config.horizontal_gap_ratio):
+            left = min(item[0] for item in run)
+            top = min(item[1] for item in run)
+            right = max(item[0] + item[2] for item in run)
+            bottom = max(item[1] + item[3] for item in run)
+            if right <= left or bottom <= top or len(run) < config.color_min_components:
+                continue
+            coverage = (right - left) / width
+            if coverage < config.color_min_coverage:
+                continue
+            run_mask = np.zeros(mask.shape, dtype=np.uint8)
+            for component in run:
+                run_mask[labels == component[5]] = 255
+            density = float((run_mask[top:bottom, left:right] > 0).mean())
+            score = 0.5 * min(1.0, coverage / 0.25) + 0.3 * min(1.0, density / 0.25) + 0.2 * min(1.0, len(run) / 5.0)
+            if score <= best_score:
+                continue
+            best_score = score
+            best = FrameDetection(
+                score=round(score, 4),
+                has_subtitle=score >= config.threshold,
+                components=len(run),
+                coverage=round(coverage, 4),
+                density=round(density, 4),
+                bright_fraction=round(density, 4),
+                bbox=(left, top, right - left, bottom - top),
+                mask=run_mask if score >= config.threshold else None,
+            )
+    return best
+
+
 def detect_subtitle(image: np.ndarray, config: DetectionConfig = DetectionConfig()) -> FrameDetection:
     """Return the subtitle score and the text mask for one crop.
 
@@ -281,6 +401,13 @@ def detect_subtitle(image: np.ndarray, config: DetectionConfig = DetectionConfig
     """
     if image is None or image.size == 0:
         raise DetectionError("empty crop image")
+    if config.color_check:
+        colored = _color_detection(image, config)
+        if colored is not None and colored.has_subtitle:
+            return colored
+        # No caption-coloured glyph pair in this crop: report a clean miss with
+        # no bbox, so the OCR rescue pass cannot re-admit bright background.
+        return FrameDetection(0.0, False, colored.components if colored else 0, 0.0, 0.0, 0.0, None, None)
     height, width = image.shape[:2]
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (3, 3), 0)

@@ -194,6 +194,7 @@ class CropProcessor:
         frame_width: int,
         frame_height: int,
         logger: logging.Logger,
+        crops_dir: Path | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.config = config
@@ -210,7 +211,7 @@ class CropProcessor:
             clipLimit=config.clahe_clip_limit,
             tileGridSize=(config.clahe_tile_grid, config.clahe_tile_grid),
         )
-        self._crops_dir = output_dir / "crops"
+        self._crops_dir = Path(crops_dir) if crops_dir is not None else output_dir / "crops"
         self._crops_dir.mkdir(parents=True, exist_ok=True)
         for variant in config.variants:
             (self._crops_dir / variant).mkdir()
@@ -297,8 +298,9 @@ class CropProcessor:
             "crop_width": self.box.width,
             "crop_height": self.box.height,
             **summary,
-            "path_pattern": "crops/{frame_index:06d}.png",
-            "variant_path_pattern": "crops/{variant}/{frame_index:06d}.png",
+            "path_pattern": f"{self._crops_dir.name}/{{frame_index:06d}}.png",
+            "variant_path_pattern": f"{self._crops_dir.name}/{{variant}}/{{frame_index:06d}}.png",
+            "crops_dir": str(self._crops_dir),
             "preview_samples": sorted(frame_index for frame_index, _, _ in self._preview_samples),
         }
 
@@ -307,12 +309,14 @@ class CropProcessor:
         self._write_preview()
 
     def _write_config(self, status: str) -> None:
-        path = self.output_dir / "crop_config.json"
-        temporary = path.with_suffix(".json.tmp")
-        temporary.write_text(
-            json.dumps(self.config_dict(status), ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        temporary.replace(path)
+        payload = json.dumps(self.config_dict(status), ensure_ascii=False, indent=2) + "\n"
+        # The crops folder is the durable half of stage 1: write the config next
+        # to the PNGs so a later run can prove the crops belong to that region,
+        # and keep a copy in the task folder for the reports.
+        for target in (self._crops_dir / "crop_config.json", self.output_dir / "crop_config.json"):
+            temporary = target.with_suffix(".json.tmp")
+            temporary.write_text(payload, encoding="utf-8")
+            temporary.replace(target)
 
     def _write_preview(self) -> None:
         samples = sorted(self._preview_samples, key=lambda sample: sample[0])

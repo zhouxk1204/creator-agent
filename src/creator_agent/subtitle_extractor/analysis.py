@@ -14,7 +14,7 @@ from typing import Any
 
 from creator_agent.subtitle_extractor.crop import CropConfig, CropProcessor
 from creator_agent.subtitle_extractor.extraction import ExtractionConfig, SubtitleExtractor
-from creator_agent.subtitle_extractor.ocr import OcrEngine
+from creator_agent.subtitle_extractor.ocr import OcrCache, OcrEngine
 from creator_agent.subtitle_extractor.paths import default_task_dir
 from creator_agent.subtitle_extractor.timeline import FrameRecord, FrameTimeline, VideoAnalysisError
 
@@ -49,6 +49,8 @@ def analyze_video(
     crop_config: CropConfig | None = None,
     extraction_config: ExtractionConfig | None = None,
     ocr_engine: OcrEngine | None = None,
+    crops_dir: Path | None = None,
+    ocr_cache: OcrCache | None = None,
     on_progress: Callable[[int, int | None], None] | None = None,
 ) -> AnalysisResult:
     input_path = input_path.expanduser().resolve()
@@ -137,6 +139,8 @@ def analyze_video(
                 crop_config=crop_config,
                 extraction_config=extraction_config,
                 ocr_engine=ocr_engine,
+                crops_dir=crops_dir,
+                ocr_cache=ocr_cache,
                 on_progress=on_progress,
             )
     except VideoAnalysisError:
@@ -157,6 +161,8 @@ def _decode(
     crop_config: CropConfig | None,
     extraction_config: ExtractionConfig | None,
     ocr_engine: OcrEngine | None,
+    crops_dir: Path | None,
+    ocr_cache: OcrCache | None,
     on_progress: Callable[[int, int | None], None] | None,
 ) -> AnalysisResult:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -211,6 +217,7 @@ def _decode(
                 frame_width=info["width"],
                 frame_height=info["height"],
                 logger=logger,
+                crops_dir=crops_dir,
             )
         extractor: SubtitleExtractor | None = None
         if extraction_config is not None:
@@ -222,6 +229,8 @@ def _decode(
                 logger=logger,
                 engine=ocr_engine,
                 input_path=input_path,
+                probe_crops_dir=processor.crops_dir if processor is not None else crops_dir,
+                ocr_cache=ocr_cache,
             )
         anomalies_file = stack.enter_context(
             (output_dir / "timestamp_anomalies.jsonl").open("w", encoding="utf-8", buffering=1)

@@ -7,6 +7,7 @@ import math
 import re
 import shutil
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -28,7 +29,7 @@ from creator_agent.subtitle_extractor.grouping import (
     Style,
     SubtitleGroup,
 )
-from creator_agent.subtitle_extractor.ocr import OcrEngine, OcrReading
+from creator_agent.subtitle_extractor.ocr import OcrCache, OcrEngine, OcrReading
 from creator_agent.subtitle_extractor.ocr_audit import audit_text
 from creator_agent.subtitle_extractor.srt import SrtCue, build_srt
 
@@ -295,6 +296,8 @@ def rescue_detection(
     detection: FrameDetection,
     engine: OcrEngine,
     config: ExtractionConfig,
+    *,
+    reader: Callable[[Image.Image], OcrReading] | None = None,
 ) -> tuple[FrameDetection, OcrReading] | None:
     """Second chance for a borderline frame: read the candidate box with OCR.
 
@@ -316,7 +319,7 @@ def rescue_detection(
         # Read the whole band, not the candidate box: the brightness detector
         # often boxes one stroke of a coloured glyph, while the recogniser needs
         # the full line to return anything.
-        reading = engine.read(image)
+        reading = reader(image) if reader is not None else engine.read(image)
     except Exception:  # a rescue attempt must never abort the run
         return None
     text = clean_caption(reading.text)
@@ -488,6 +491,8 @@ class SubtitleExtractor:
         logger: logging.Logger,
         engine: OcrEngine | None,
         input_path: Path,
+        probe_crops_dir: Path | None = None,
+        ocr_cache: OcrCache | None = None,
     ) -> None:
         self.output_dir = output_dir
         self.config = config
@@ -496,6 +501,7 @@ class SubtitleExtractor:
         self.logger = logger
         self.engine = engine
         self.input_path = input_path
+        self.ocr_cache = ocr_cache
 
         (output_dir / "groups").mkdir(parents=True, exist_ok=True)
         (output_dir / "ocr").mkdir(exist_ok=True)
@@ -511,18 +517,39 @@ class SubtitleExtractor:
         self._suspects: list[dict[str, Any]] = []
         self._closed = False
         # Saved crops let the cue edges be verified frame by frame later on.
-        self._probe_dirs = [folder for folder in (output_dir / "crops", Path(input_path) / "crops") if folder.is_dir()]
+        candidates = [probe_crops_dir, output_dir / "crops", Path(input_path) / "crops"]
+        self._probe_dirs = [folder for folder in candidates if folder is not None and folder.is_dir()]
         self._probe_cache: dict[int, str] = {}
+
+    def _read(self, frame_index: int, image: Image.Image, region: tuple[int, int] | None = None) -> OcrReading:
+        """OCR one frame, reusing a cached reading when the cache is warm."""
+        if self.engine is None:
+            raise ExtractionError("OCR engine is not configured")
+        if self.ocr_cache is not None:
+            cached = self.ocr_cache.get(frame_index, region)
+            if cached is not None:
+                return cached
+        reading = self.engine.read(image, region=region)
+        self._ocr_calls += 1
+        if self.ocr_cache is not None:
+            self.ocr_cache.put(frame_index, region, reading)
+        return reading
 
     def observe(self, frame_index: int, image: Image.Image) -> None:
         self._processed_frames += 1
         bgr = cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
         detection = detect_subtitle(bgr, self.config.detection)
         if not detection.has_subtitle and self.engine is not None:
-            rescued = rescue_detection(image, bgr, detection, self.engine, self.config)
+            rescued = rescue_detection(
+                image,
+                bgr,
+                detection,
+                self.engine,
+                self.config,
+                reader=lambda probe: self._read(frame_index, probe),
+            )
             if rescued is not None:
                 detection, reading = rescued
-                self._ocr_calls += 1
                 self.logger.debug(
                     "Rescued frame %d as %r (conf %.2f, score %.2f)",
                     frame_index,
@@ -560,9 +587,8 @@ class SubtitleExtractor:
             failed = False
             for index, image, _ in candidates:
                 calls += 1
-                self._ocr_calls += 1
                 try:
-                    reading = self.engine.read(image, region=region)
+                    reading = self._read(index, image, region)
                 except Exception as exc:  # OCR failures must not abort the whole task
                     self._ocr_failures += 1
                     failed = True
@@ -930,11 +956,10 @@ class SubtitleExtractor:
                 continue
             try:
                 with Image.open(path) as handle:
-                    reading = self.engine.read(handle.convert("RGB"))
+                    reading = self._read(frame, handle.convert("RGB"))
             except Exception:  # a probe frame must never abort the run
                 self._ocr_failures += 1
                 return ""
-            self._ocr_calls += 1
             text = clean_caption(reading.text)
             self._probe_cache[frame] = text
             return text
@@ -1063,6 +1088,7 @@ class SubtitleExtractor:
             "ocr_failures": self._ocr_failures,
             "ocr_suspects": len(self._suspects),
             "ocr_device": getattr(self.engine, "summary", None) if self.engine else None,
+            "ocr_cache": self.ocr_cache.summary() if self.ocr_cache is not None else None,
             "confidence_threshold": self.config.confidence_threshold,
             "srt": "result.srt",
         }
@@ -1089,4 +1115,6 @@ class SubtitleExtractor:
             )
 
     def _release(self) -> None:
-        """Nothing to flush: all per-frame detail is kept in groups.json."""
+        """Flush the OCR cache: re-runs then skip recognition for old frames."""
+        if self.ocr_cache is not None:
+            self.ocr_cache.flush()

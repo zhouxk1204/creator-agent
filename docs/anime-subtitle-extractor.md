@@ -63,13 +63,22 @@ bat\subtitle\run_subtitle_srt.bat "D:\Anime\ep01.mp4" japan
 目录已记录但里面没有 `*_ocr.mp4` 时才回退到 `demo.mp4`。
 
 带参数时参数依次是输入视频、OCR 语言（默认 `ch`）、输出目录（默认素材目录下的 `<文件名>_srt`，无记录时 `output\<文件名>_srt`）。脚本会：
-检查 OCR 依赖 → 拒绝覆盖已存在的输出目录 → 实时打印单行进度条（`817 / 18718  0:04:24  45%`）→
-结束后打印 `result.json` 摘要（分组数、SRT 条数、前 5 条字幕）→ 把 `analysis.log`
-复制到 `logs\subtitle_<文件名>.log`。GPU 版跑 10 分钟片段约 8 分钟，CPU 版约 30～45 分钟。
+检查 OCR 依赖 → 输出目录已存在时自动改用 `<文件名>_srt2`、`_srt3`（绝不覆盖旧结果）→
+实时打印单行进度条（`817 / 18718  0:04:24  45%`）→ 结束后打印 `result.json` 摘要
+（分组数、SRT 条数、前 5 条字幕）→ 把 `analysis.log` 复制到 `logs\subtitle_<文件名>.log`。
+GPU 版跑 10 分钟片段约 10 分钟（解码 8 分钟 + 检测/OCR 2 分钟），CPU 版约 30～45 分钟。
 
-如果默认输出目录里已经有 `crops\crop_config.json`（同一视频跑过一遍），脚本自动切换到**复用模式**：
-跳过解码，只跑阶段 2～5，结果写到 `output\<文件名>_srt_ocr`，配置行会显示
-`mode : Reuse crops ...`，通常十几分钟就能出新 SRT。
+单个视频在素材目录里固定占三个位置：
+
+```
+<文件名>_srt[N]\        任务：result.srt、groups\、ocr\、analysis.log
+<文件名>_crops\         每一帧的裁剪图（可直接翻看核对）
+<文件名>_cache.jsonl    逐帧 OCR 缓存（复跑时直接复用识别结果）
+```
+
+同一视频已经跑过一遍（`<文件名>_crops\crop_config.json` 与旧任务目录的 `frame_index.csv` 都在）时，
+脚本自动切换到**复用模式**：跳过解码，只跑阶段 2～5，结果写到新的 `<文件名>_srt[N]`，配置行会显示
+`mode : Reuse crops ...`。此时逐帧检测结果按缓存读取，1 万 8 千帧的片段约 1～2 分钟出 SRT。
 
 ## 流水线
 
@@ -113,6 +122,21 @@ score = 0.5 × min(1, 亮像素比例 / 0.45)
 
 代价是误报略多（草地、天空纹理特定帧仍可到 0.4-0.9 分），这些组大多 OCR 成空文本，被阶段 5 挡掉，
 只多花一点 OCR 时间。**策略仍是宁可多检**：漏检的字幕补不回来，误检可以过滤。
+
+### 阶段 2b：按字幕配色检测（`--color-check`）
+
+亮度检测看不见「同一亮度的大片背景上的白描边字」，也分不清片头白色字幕和片尾曲；而本批素材的字幕
+是固定配色——**蓝色字芯 + 白色描边**。`--color-check` 直接按这对颜色找字幕：
+
+- 蓝色字芯：HSV 色相 88-120、饱和度 ≥ 110、明度 110-240；白色描边：饱和度 ≤ 65、明度 ≥ 225；
+- 只保留**紧贴白色描边**的蓝色像素（`color_outline_radius` 默认 2 像素），孤立的大块蓝色物体被排除；
+- 连通域按字高 / 宽度 / 长宽比过滤后，沿用阶段 2 的「聚带 + 横向断段 + 打分」逻辑，
+  段宽 ≥ `color_min_coverage`（0.02）、连通域数 ≥ `color_min_components`（2）才算命中；
+- 检测不到配色字幕的帧**直接判为无字幕**（不给候选框，OCR 兜底也无法把背景放回来）。
+
+实测同一集（630 秒，中文硬字幕）：旧亮度检测 132 条 / 覆盖 34%，配色检测 191 条 / 覆盖 72%，
+逐帧核对时间轴误差 ≤ 2 帧；逐半秒 OCR 得到的 162 条真实字幕里只有 3 条没进 SRT（片头汉化水印、
+日文招牌、单帧数字噪声）。误检只剩 2 条将棋盘面上的日文。
 
 ### 阶段 2.5：OCR 兜底（`rescue_enabled`）
 
@@ -196,28 +220,36 @@ score = 0.5 × min(1, 亮像素比例 / 0.45)
 | `--merge-gap` | `0.8` | 相邻组参与合并的最大间隔（秒） |
 | `--merge-similarity` | `0.80` | 合并所需文本相似度（忽略标点 / 全半角后比较） |
 | `--min-cue-duration` | `0.2` | 短于此值的条目直接不进 SRT |
+| `--color-check/--no-color-check` | 关闭 | 用「蓝色字芯 + 白色描边」配色检测字幕（固定配色片源，见阶段 2b） |
+| `--style-filter/--no-style-filter` | 开启 | 按全片主流字号 / 亮度 / 位置过滤零星招牌；配色检测已能挡住背景字，可关掉避免误杀 |
+| `--crops-dir` | `<output>\crops` | 裁剪图落盘位置；指向素材目录可把逐帧素材留在视频旁边 |
+| `--ocr-cache` | 无 | 逐帧 OCR 缓存文件，复跑时直接复用已识别的帧 |
 | `--from-crops` | 无 | 复用已有任务的 `crops/`，跳过解码，只跑阶段 2～5 |
 
 ## 复用 crops（推荐用于调算法）
 
-阶段 0/1 的产物是完全自洽的：`crops/<frame>.png` + `frame_index.csv` 就够跑后半程。改检测或
+阶段 0/1 的产物是完全自洽的：裁剪 PNG + `frame_index.csv` 就够跑后半程。改检测或
 OCR 参数后不必再花半小时解码：
 
 ```bash
-.venv\Scripts\anime-subtitle-extractor.exe --from-crops output\demo_srt --output output\demo_srt_ocr --ocr-language ch
+.venv\Scripts\anime-subtitle-extractor.exe --from-crops output\demo_srt --output output\demo_srt_ocr --ocr-language ch --ocr-cache output\demo_cache.jsonl
 ```
 
-- `--from-crops` 指向旧任务目录（含 `crops/` 与 `frame_index.csv`），`--output` 必须是新的空目录；
-- 只做 检测 → 分组 → OCR → SRT，产出与全量跑批一致（`detection/`、`groups/`、`ocr/`、`result.srt`）；
-- 批量启动脚本 `bat\subtitle\run_subtitle_srt.bat` 已自动判断：默认输出目录里存在
-  `crops\crop_config.json` 时，改为 `--from-crops`，并把结果写到 `output\<名称>_srt_ocr`，屏幕日志会打印
-  `mode : Reuse crops ...`。同一个视频反复调参时省掉全部解码时间。
+- `--from-crops` 指向旧任务目录（含 `frame_index.csv`），`--output` 必须是新的空目录；
+- 裁剪图在任务目录之外时加 `--crops-dir <裁剪目录>`，回扫失误帧时直接读那份 PNG；
+- 只做 检测 → 分组 → OCR → SRT，产出与全量跑批一致（`groups/`、`ocr/`、`result.srt`）；
+- 加 `--ocr-cache` 后，一帧的识别结果只算一次：同配置复跑常常是 0 次 OCR 调用；
+- 批量启动脚本 `bat\subtitle\run_subtitle_srt.bat` 已自动判断：`<名称>_crops\crop_config.json` 与
+  旧任务目录的 `frame_index.csv` 都在时，改为 `--from-crops`，结果写到下一个 `<名称>_srt[N]`，
+  屏幕日志会打印 `mode : Reuse crops ...`。同一个视频反复调参时省掉全部解码时间。
 
 ## 输出位置
 
 默认输出根目录取 `logs/.last_doraemon_materials` 记录的素材目录（每次素材下载刷新），任务目录为
-`<素材目录>/<视频名>_srt`；记录为空或目录已不存在时回退到仓库 `output/<视频名>_srt`。
-`--output` 仍可显式指定，`--from-crops` 默认在 crops 同级新建 `<名字>_ocr`。
+`<素材目录>/<视频名>_srt`（已存在则 `<视频名>_srt2`、`_srt3`…，从不覆盖）；
+记录为空或目录已不存在时回退到仓库 `output/<视频名>_srt`。
+`--output` 仍可显式指定；裁剪图与 OCR 缓存由 `--crops-dir`、`--ocr-cache` 决定，批处理脚本默认
+放在素材目录的 `<视频名>_crops` 与 `<视频名>_cache.jsonl`。
 
 ## OCR 设备
 

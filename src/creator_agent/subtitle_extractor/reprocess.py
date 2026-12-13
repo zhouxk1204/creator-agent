@@ -17,7 +17,7 @@ from typing import Any
 from PIL import Image
 
 from creator_agent.subtitle_extractor.extraction import ExtractionConfig, SubtitleExtractor
-from creator_agent.subtitle_extractor.ocr import OcrEngine
+from creator_agent.subtitle_extractor.ocr import OcrCache, OcrEngine
 from creator_agent.subtitle_extractor.timeline import VideoAnalysisError
 
 
@@ -44,13 +44,12 @@ def read_frame_times(crops_dir: Path) -> list[tuple[float, float]]:
     return times
 
 
-def _crop_files(crops_dir: Path) -> list[Path]:
-    folder = crops_dir / "crops"
-    if not folder.is_dir():
-        raise VideoAnalysisError(f"Crops folder has no crops/ directory: {folder}")
-    files = sorted(folder.glob("*.png"))
+def _crop_files(crops_folder: Path) -> list[Path]:
+    if not crops_folder.is_dir():
+        raise VideoAnalysisError(f"Crops folder is missing: {crops_folder}")
+    files = sorted(crops_folder.glob("*.png"))
     if not files:
-        raise VideoAnalysisError(f"Crops folder is empty: {folder}")
+        raise VideoAnalysisError(f"Crops folder is empty: {crops_folder}")
     return files
 
 
@@ -60,17 +59,25 @@ def analyze_crops(
     output_dir: Path,
     extraction_config: ExtractionConfig,
     ocr_engine: OcrEngine | None = None,
+    crops_folder: Path | None = None,
+    ocr_cache: OcrCache | None = None,
     on_progress: Callable[[int, int | None], None] | None = None,
 ) -> Path:
-    """Detect, group and OCR subtitles from existing crops; returns the output dir."""
+    """Detect, group and OCR subtitles from existing crops; returns the output dir.
+
+    ``crops_dir`` stays the folder that owns ``frame_index.csv`` and
+    ``video_info.json``; ``crops_folder`` says where the PNGs themselves live
+    when stage 1 wrote them outside the task folder (``--crops-dir``).
+    """
     crops_dir = crops_dir.expanduser().resolve()
     output_dir = output_dir.expanduser().resolve()
+    crops_folder = crops_folder.expanduser().resolve() if crops_folder is not None else crops_dir / "crops"
     try:
         if output_dir.exists() and (not output_dir.is_dir() or any(output_dir.iterdir())):
             raise VideoAnalysisError(
                 f"Output path is not an empty directory: {output_dir}. Choose a different --output directory."
             )
-        files = _crop_files(crops_dir)
+        files = _crop_files(crops_folder)
         times = read_frame_times(crops_dir)
         if len(files) != len(times):
             raise VideoAnalysisError(f"{len(files)} crops but {len(times)} frame index rows in {crops_dir}")
@@ -129,6 +136,8 @@ def analyze_crops(
         logger=logger,
         engine=ocr_engine,
         input_path=crops_dir,
+        probe_crops_dir=crops_folder,
+        ocr_cache=ocr_cache,
     )
     try:
         logger.info("Stages 2-5 from existing crops: %d images under %s", len(files), crops_dir)
@@ -172,6 +181,7 @@ def analyze_crops(
             "height": height,
             "frame_count": len(files),
             "crops_source": str(crops_dir),
+            "crops_folder": str(crops_folder),
             "extraction": summary,
         },
     )

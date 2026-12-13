@@ -5,7 +5,9 @@ PaddleOCR is the first implementation; new engines only need to provide
 ``name`` and ``read(image) -> OcrReading``.
 """
 
+import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 import cv2
@@ -377,3 +379,91 @@ def is_confident(reading: OcrReading, threshold: float) -> bool:
     if not reading.text or reading.status != "ok":
         return False
     return reading.confidence >= threshold
+
+
+class OcrCache:
+    """Per-frame OCR result cache so a re-run only recognises new frames.
+
+    Grouping and SRT parameters change far more often than the recognition
+    result of a given crop, so the readings are kept on disk next to the crops.
+    One JSONL line per (frame, region) pair; a signature line guards against
+    reusing readings produced by another engine or language.
+    """
+
+    def __init__(self, path: Path, signature: str) -> None:
+        self.path = Path(path)
+        self.signature = signature
+        self.hits = 0
+        self.misses = 0
+        self._entries: dict[str, dict[str, object]] = {}
+        self._load()
+
+    @staticmethod
+    def _mode_key(region: tuple[int, int] | None) -> str:
+        return "full" if region is None else f"{int(region[0])}:{int(region[1])}"
+
+    def _read_key(self, frame: int, region: tuple[int, int] | None) -> str:
+        return f"{frame}|{self._mode_key(region)}"
+
+    def _load(self) -> None:
+        if not self.path.is_file():
+            return
+        try:
+            with self.path.open(encoding="utf-8") as handle:
+                first = handle.readline().strip()
+                if not first:
+                    return
+                header = json.loads(first)
+                if header.get("signature") != self.signature:
+                    # Different engine/language: old readings are not comparable.
+                    return
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    entry = json.loads(line)
+                    self._entries[str(entry["k"])] = entry["v"]
+        except (OSError, ValueError, KeyError):
+            self._entries = {}
+
+    def get(self, frame: int, region: tuple[int, int] | None) -> OcrReading | None:
+        value = self._entries.get(self._read_key(frame, region))
+        if value is None:
+            self.misses += 1
+            return None
+        self.hits += 1
+        return OcrReading(
+            text=str(value.get("text", "")),
+            confidence=float(value.get("confidence", 0.0)),
+            engine=str(value.get("engine", "cache")),
+            box_count=int(value.get("box_count", 0)),
+            status=str(value.get("status", "ok")),
+            render=str(value.get("render", "color")),
+        )
+
+    def put(self, frame: int, region: tuple[int, int] | None, reading: OcrReading) -> None:
+        self._entries[self._read_key(frame, region)] = {
+            "text": reading.text,
+            "confidence": round(float(reading.confidence), 4),
+            "engine": reading.engine,
+            "box_count": int(reading.box_count),
+            "status": reading.status,
+            "render": reading.render,
+        }
+
+    def flush(self) -> None:
+        """Rewrite the cache file; one header line plus one line per reading."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = self.path.with_suffix(self.path.suffix + ".tmp")
+        try:
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"signature": self.signature}, ensure_ascii=False) + "\n")
+                for key, value in self._entries.items():
+                    handle.write(json.dumps({"k": key, "v": value}, ensure_ascii=False) + "\n")
+            temporary.replace(self.path)
+        except OSError:
+            # A cache that cannot be written must never fail the task.
+            temporary.unlink(missing_ok=True)
+
+    def summary(self) -> str:
+        return f"OCR cache hits {self.hits}, misses {self.misses}"
