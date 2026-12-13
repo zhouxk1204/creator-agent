@@ -1,0 +1,32 @@
+{
+  "samples": 1,
+  "card_counts": {
+    "2": 1
+  },
+  "first_card_seconds": {
+    "min": 74.007,
+    "median": 74.007,
+    "max": 74.007
+  },
+  "card_gap_seconds": {
+    "min": 748.948,
+    "median": 748.948,
+    "max": 748.948
+  },
+  "search": {
+    "first_card_window_seconds": [
+      40.0,
+      160.0
+    ],
+    "card_gap_window_seconds": [
+      480.0,
+      840.0
+    ],
+    "pad_seconds": 30.0,
+    "min_window_seconds": 120.0,
+    "min_samples_for_learned": 5
+  },
+  "episodes": [
+    "946"
+  ]
+}

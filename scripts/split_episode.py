@@ -4,6 +4,18 @@ A downloaded Doraemon episode file (e.g. ``935.mp4``) usually contains two
 stories (rarely three), each starting with a static title card held for ~6s.
 This tool finds those cards WITHOUT OCR/AI, purely from vision statistics:
 
+  0. Split memory (default on): the scan decodes video, so its cost tracks how
+     much of the file it walks through. Every healthy split is therefore
+     remembered as JSON under ``data/doraemon_split_memory/`` (one
+     ``<episode>.json`` per episode plus a ``patterns.json`` summary), and
+     later runs decode only the windows the memory predicts -- card #1 a
+     couple of minutes in, the next card one story later -- in chunks that
+     stop as soon as the card is complete. A 25-minute broadcast then costs
+     a few hundred video-seconds instead of all of it. The windows only
+     decide WHERE to look: the frame-accurate boundaries still come from
+     steps 1-6 below, and a window with no card falls back to a scan from
+     there to the end. ``--no-prior`` scans everything, ``--no-memory``
+     keeps a run from recording, ``--memory-dir`` relocates the memory.
   1. Low-frequency scan (one sample every --interval seconds, default 0.5s),
      each sample reduced to a tiny grayscale signature.
   2. Find runs where every sample matches the run's FIRST sample (the anchor)
@@ -18,10 +30,13 @@ This tool finds those cards WITHOUT OCR/AI, purely from vision statistics:
      first/last frame is the strongest discontinuity (hard cut) on each side.
   6. Verify the card actually shows BIG TITLE TEXT (no OCR): on the card's
      middle frame, MSER components of character size are clustered into
-     baseline-aligned lines; a title line is >=4 same-size stroke-dense
-     components in the upper part of the frame. Static shots without title
-     text (post-story bumpers, sponsor stills) are dropped here; in
-     --preview they are kept but labelled NOTEXT. --no-text-filter disables.
+     baseline-aligned lines; a title line is >=4 same-size components whose
+     interiors are stroke-dense AND high-contrast, sitting in the TOP of the
+     frame (line centre <=0.34H, title cards put their big text at the top),
+     centred horizontally, reaching neither frame edge and wide enough to be
+     a phrase. Static shots without title text (post-story bumpers, sponsor
+     stills, held cels of characters) are dropped here; in --preview they are
+     kept but labelled NOTEXT. --no-text-filter disables.
   7. Split points = the START of every title card INCLUDING the first one:
      story #1 begins at its card, and the OP/intro before it is discarded
      (--keep-intro keeps the old behavior of starting story #1 at 0:00).
@@ -73,6 +88,7 @@ This tool finds those cards WITHOUT OCR/AI, purely from vision statistics:
 Usage:
     uv run python scripts/split_episode.py input/935.mp4 --preview   # detect + report + images only
     uv run python scripts/split_episode.py input/935.mp4             # detect + cut + write 935_split.json
+    uv run python scripts/split_episode.py input/935.mp4 --no-prior   # ignore the learned search windows
     uv run python scripts/split_episode.py input/935.mp4 --confirm   # detect + show contact sheet, y/n -> cut
     uv run python scripts/split_episode.py input/935.mp4 --confirm-anomaly
         # cut directly when the split looks healthy; only anomalies (title-card
@@ -101,7 +117,9 @@ import re
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 try:
@@ -128,9 +146,19 @@ TEXT_CHAR_H_MIN = 0.03  # MSER component height range for "character" candidates
 TEXT_CHAR_H_MAX = 0.25
 TEXT_LINE_MIN = 4  # a title line needs at least this many same-size components
 TEXT_DENSITY_MIN = 0.055  # mean interior stroke density of a real text line
-TEXT_CY_MAX = 0.45  # title text sits in the upper part of the card
+TEXT_CONTRAST_MIN = 70.0  # median interior luma std of a line's glyphs: a real
+# glyph mixes a bright stroke with a dark outline (~95-105 on these cards), while
+# the flat-ish art clutter of an ordinary still (foliage, roof edges, faces)
+# measures ~40 even though its interiors are edge-dense
+TEXT_CY_MAX = 0.34  # the title's line centre must sit in the TOP third of the
+# frame: a title card puts its big text at the top, whereas the text-like clutter
+# of a mid-frame still (a held cel of characters in a yard) sits around the middle
 TEXT_LINE_H_MIN = 0.12  # median char height of the TITLE line: real titles are
 # ~0.17H; corner logos / mini-corner captions are ~0.08H and must not count
+TEXT_CX_TOL = 0.15  # ...and the line is x-centred: titles are centred on the
+# card, art clutter that clusters into glyph-sized boxes is not
+TEXT_EDGE_MARGIN = 0.02  # a title line never touches the left / right frame edge
+TEXT_SPAN_MIN = 0.20  # a title is a whole phrase, not a lone corner caption
 TEXT_X_GAP_RATIO = 2.5  # max x-gap between consecutive glyphs, in median glyph widths
 TEXT_BASELINE_TOL = 0.55  # max |cy - line baseline| in medians glyph heights
 
@@ -200,6 +228,24 @@ END_REF_SEARCH_BACK = 210.0  # scan this much story tail before the boundary
 EXPECTED_TITLE_CARDS = 2
 STORY_MIN_MINUTES = 8.0
 STORY_MAX_MINUTES = 13.0
+
+# --- split memory: search windows learned from previous episodes --------------
+# The low-frequency scan decodes video, so its cost is proportional to how much
+# of the file it walks through -- a whole 25-minute broadcast on every run. But
+# each week's episode has the same skeleton: card #1 a couple of minutes in
+# (right after the OP), then the next card one story later (8~13 min). Every
+# finished healthy split is therefore remembered as JSON under MEMORY_DIR, and
+# later runs decode only the windows the memory predicts, stopping as soon as
+# the card is complete. The windows decide WHERE to look, never the boundary:
+# the frame-accurate times still come from the real cut detection.
+MEMORY_DIR = Path(__file__).resolve().parents[1] / "data" / "doraemon_split_memory"
+PATTERNS_NAME = "patterns.json"  # memory summary written next to the per-episode records
+PRIOR_PAD = 30.0  # seconds of slack padded on both sides of a learned window
+PRIOR_MIN_WINDOW = 120.0  # a learned window is never narrower than this
+PRIOR_MIN_SAMPLES = 5  # fewer remembered episodes -> keep the structural defaults
+DEFAULT_FIRST_CARD = (40.0, 160.0)  # card #1 (after the OP) on an unknown source
+DEFAULT_CARD_GAP = (STORY_MIN_MINUTES * 60.0, STORY_MAX_MINUTES * 60.0 + 60.0)
+SCAN_CHUNK = 60.0  # seconds of video decoded before an early-exit window re-checks
 
 
 @dataclass
@@ -279,29 +325,34 @@ def open_capture(video: Path) -> cv2.VideoCapture:
     return cv2.VideoCapture(str(video))
 
 
-def scan_samples(cap: cv2.VideoCapture, fps: float, interval: float) -> list[Sample]:
-    """Decode one frame every ``interval`` seconds (grab-skipping the rest)."""
+def scan_samples(
+    cap: cv2.VideoCapture, fps: float, interval: float, t0: float = 0.0, t1: float | None = None
+) -> list[Sample]:
+    """Decode one frame every ``interval`` seconds in ``[t0, t1]``.
+
+    Frames in between are ``grab``-skipped (still decoded, but not converted),
+    so the cost is proportional to the SPAN of video scanned -- which is exactly
+    what the learned search windows (see ``SplitPrior``) shrink.
+    """
     step = max(1, round(fps * interval))
+    f0 = max(0, int(round(t0 * fps)))
+    f1 = None if t1 is None else int(round(t1 * fps))
     samples: list[Sample] = []
-    idx = 0  # next frame index to be read/grabbed
-    n_targets = 0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
-    while True:
-        target = n_targets * step
-        while idx < target:
-            if not cap.grab():
-                return samples
-            idx += 1
+    cap.set(cv2.CAP_PROP_POS_FRAMES, f0)
+    idx = f0  # frame index of the sample about to be read
+    while f1 is None or idx <= f1:
         ok, frame = cap.read()
-        if not ok:
+        if not ok or frame is None:
             return samples
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         sig = cv2.resize(gray, SIG_SIZE, interpolation=cv2.INTER_AREA)
         samples.append(Sample(t=idx / fps, sig=sig, mean=float(sig.mean()), std=float(sig.std())))
-        idx += 1
-        n_targets += 1
-        if total and n_targets % 500 == 0:
-            print(f"  扫描中... {idx}/{total} 帧", file=sys.stderr)
+        idx += step
+        for _ in range(step - 1):
+            if not cap.grab():
+                return samples
+        if len(samples) % 500 == 0:
+            print(f"  扫描中... {fmt_time(idx / fps)}", file=sys.stderr)
     return samples
 
 
@@ -532,37 +583,110 @@ def _baseline_lines(boxes: list[tuple[int, int, int, int]]) -> list[list[tuple[i
     return lines
 
 
+def _interior_roi(box: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
+    """Inner rectangle of a glyph box, excluding a boundary ring.
+
+    Text strokes criss-cross the character interior; a blob's outline only
+    lives at its boundary, so blob interiors are nearly edge-free. The same
+    ring is skipped for both the stroke-density and the contrast measure so
+    neither counts the outline itself as evidence.
+    """
+    x, y, w, h = box
+    r = int(min(w, h) * 0.18)
+    return x + r, y + r, x + w - r, y + h - r
+
+
 def _interior_stroke_density(edges: np.ndarray, box: tuple[int, int, int, int]) -> float:
     """Edge density inside a box EXCLUDING a boundary ring.
 
     Text strokes criss-cross the character interior; a blob's outline only
     lives at its boundary, so blob interiors are nearly edge-free.
     """
-    x, y, w, h = box
-    r = int(min(w, h) * 0.18)
-    xi0, yi0, xi1, yi1 = x + r, y + r, x + w - r, y + h - r
-    if xi1 <= xi0 or yi1 <= yi0:
+    x0, y0, x1, y1 = _interior_roi(box)
+    if x1 <= x0 or y1 <= y0:
         return 0.0
-    roi = edges[yi0:yi1, xi0:xi1]
+    roi = edges[y0:y1, x0:x1]
     return float(np.count_nonzero(roi)) / roi.size
+
+
+def _interior_contrast(gray: np.ndarray, box: tuple[int, int, int, int]) -> float:
+    """Luma std inside a box EXCLUDING a boundary ring.
+
+    A real title glyph puts a bright stroke next to a dark outline, so its
+    interior is strongly two-toned (std ~95-105). Art clutter that survived
+    the stroke-density test (foliage, roof edges, a character's face) is much
+    flatter inside (~40), which is what separates text from "text-like".
+    """
+    x0, y0, x1, y1 = _interior_roi(box)
+    if x1 <= x0 or y1 <= y0:
+        return 0.0
+    return float(gray[y0:y1, x0:x1].std())
+
+
+@dataclass(frozen=True)
+class LineStats:
+    """Geometry and appearance of one clustered text line.
+
+    ``cy``, ``med_h``, ``cx``, ``x0``, ``x1`` are fractions of the frame; and
+    ``span`` derives the line's width from the edges.
+    """
+
+    cy: float  # vertical centre of the line
+    med_h: float  # median glyph height
+    density: float  # mean interior stroke density across the line's glyphs
+    cx: float  # horizontal centre of the line's bounding box
+    x0: float  # left edge
+    x1: float  # right edge
+    contrast: float  # median interior luma std across the line's glyphs
+
+    @property
+    def span(self) -> float:
+        return self.x1 - self.x0
+
+
+def _line_stats(gray: np.ndarray, edges: np.ndarray, line: list[tuple[int, int, int, int]]) -> LineStats:
+    h, w = gray.shape[:2]
+    xs = [b[0] for b in line]
+    x1s = [b[0] + b[2] for b in line]
+    return LineStats(
+        cy=float(np.mean([b[1] + b[3] / 2 for b in line])) / h,
+        med_h=float(np.median([b[3] for b in line])) / h,
+        density=float(np.mean([_interior_stroke_density(edges, b) for b in line])),
+        cx=((min(xs) + max(x1s)) / 2) / w,
+        x0=min(xs) / w,
+        x1=max(x1s) / w,
+        contrast=float(np.median([_interior_contrast(gray, b) for b in line])),
+    )
+
+
+def _is_title_line(s: LineStats) -> bool:
+    """True when a clustered line looks like the card's BIG TITLE TEXT.
+
+    Every gate must hold: big glyphs, stroke-dense AND high-contrast interiors,
+    in the TOP of the frame, centred horizontally, reaching neither frame edge,
+    and wide enough to be a phrase. The top-band + centring + contrast gates
+    are what keep an ordinary held cel out: its art (faces, foliage, roof lines)
+    clusters into glyph-sized stroke-dense boxes, but that clutter sits around
+    the middle of the frame, is not a centred phrase, and is flatter inside.
+    """
+    return (
+        s.cy <= TEXT_CY_MAX
+        and s.med_h >= TEXT_LINE_H_MIN
+        and s.density >= TEXT_DENSITY_MIN
+        and s.contrast >= TEXT_CONTRAST_MIN
+        and abs(s.cx - 0.5) <= TEXT_CX_TOL
+        and s.x0 >= TEXT_EDGE_MARGIN
+        and s.x1 <= 1.0 - TEXT_EDGE_MARGIN
+        and s.span >= TEXT_SPAN_MIN
+    )
 
 
 def has_title_text(frame: np.ndarray) -> bool:
     """True if the frame shows a line of BIG TITLE TEXT (see docstring step 6)."""
-    h = frame.shape[0]
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
     edges = cv2.Canny(cv2.GaussianBlur(gray, (3, 3), 0), 60, 160)
-    for line in _baseline_lines(_mser_char_boxes(gray)):
-        cy = float(np.mean([b[1] + b[3] / 2 for b in line])) / h
-        if cy > TEXT_CY_MAX:
-            continue
-        med_h = float(np.median([b[3] for b in line])) / h
-        if med_h < TEXT_LINE_H_MIN:
-            continue
-        density = float(np.mean([_interior_stroke_density(edges, b) for b in line]))
-        if density >= TEXT_DENSITY_MIN:
-            return True
-    return False
+    boxes = _mser_char_boxes(gray)
+    return any(_is_title_line(_line_stats(gray, edges, line)) for line in _baseline_lines(boxes))
 
 
 def _is_black_frame(sig: np.ndarray) -> bool:
@@ -907,23 +1031,228 @@ def split_anomalies(split_cards: list[Candidate], episodes: list[dict]) -> list[
     return issues
 
 
-def detect_title_cards(
-    video: Path, interval: float, anchor_sim: float, min_duration: float, pad: float, text_filter: bool = True
-):
-    cap = open_capture(video)
-    if not cap.isOpened():
-        raise SystemExit(f"无法打开视频: {video}")
-    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
-    frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    duration = frames / fps if frames else 0.0
+@dataclass(frozen=True)
+class SplitPrior:
+    """Where title cards are expected, learned from previously split episodes.
 
-    print(f"视频: {video.name}  fps={fps:.3f}  帧数={frames}  时长={fmt_time(duration)}")
-    samples = scan_samples(cap, fps, interval)
-    print(f"低频采样 {len(samples)} 点 (每 {interval}s)")
+    ``samples`` is how many episodes the numbers rest on; below
+    PRIOR_MIN_SAMPLES the structural defaults are used instead of a learned
+    range, so a single unusual episode cannot pin the search to its own
+    timing. Either way the prior only narrows WHERE to decode: the exact
+    boundary of every card is still measured on the frames themselves.
+    """
 
-    runs = find_stable_runs(samples, anchor_sim, min_duration)
-    print(f"稳定区间 {len(runs)} 个 (≥{min_duration}s, 锚定相似度≥{anchor_sim})")
+    samples: int = 0
+    card_target: int = EXPECTED_TITLE_CARDS  # how many cards one episode has
+    first_card: tuple[float, float] = DEFAULT_FIRST_CARD  # card #1 start (s)
+    card_gap: tuple[float, float] = DEFAULT_CARD_GAP  # card-to-card distance (s)
 
+    def first_card_window(self, duration: float) -> tuple[float, float] | None:
+        """Search window holding card #1 (``None`` when it lies past the end)."""
+        return _search_window(self.first_card, duration)
+
+    def next_card_window(self, prev_start: float, duration: float) -> tuple[float, float] | None:
+        """Search window holding the card that follows ``prev_start``.
+
+        No window is offered when even the earliest predicted time would leave
+        less than a whole story before the video ends: a card there could not
+        open one, so searching for it only costs decode time.
+        """
+        if prev_start + self.card_gap[0] >= duration - STORY_MIN_MINUTES * 60.0:
+            return None
+        return _search_window((prev_start + self.card_gap[0], prev_start + self.card_gap[1]), duration)
+
+
+def _search_window(bounds: tuple[float, float], duration: float) -> tuple[float, float] | None:
+    """Padded, clamped, minimum-width search window (``None`` = nothing to scan)."""
+    lo, hi = bounds
+    if lo >= duration:
+        # the earliest position the memory predicts is already past the video
+        # end, so no card can sit in this window at all
+        return None
+    if hi - lo < PRIOR_MIN_WINDOW:
+        mid = (lo + hi) / 2
+        lo, hi = mid - PRIOR_MIN_WINDOW / 2, mid + PRIOR_MIN_WINDOW / 2
+    lo = max(0.0, lo - PRIOR_PAD)
+    hi = min(duration, hi + PRIOR_PAD)
+    if hi - lo < 1.0:
+        return None
+    return lo, hi
+
+
+def _card_starts(record: dict) -> list[float]:
+    return [float(card["start"]) for card in record.get("cards") or [] if "start" in card]
+
+
+def read_split_records(memory_dir: Path) -> list[dict]:
+    """Every remembered split in ``memory_dir`` (``patterns.json`` aside).
+
+    A corrupt or foreign file is skipped rather than failing the run: the
+    memory is an optimisation, never a dependency.
+    """
+    records: list[dict] = []
+    if not memory_dir.is_dir():
+        return records
+    for path in sorted(memory_dir.glob("*.json")):
+        if path.name == PATTERNS_NAME:
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and _card_starts(data):
+            records.append(data)
+    return records
+
+
+def load_split_prior(memory_dir: Path) -> SplitPrior:
+    """``SplitPrior`` learned from the remembered splits (defaults when cold)."""
+    firsts: list[float] = []
+    gaps: list[float] = []
+    counts: list[int] = []
+    for record in read_split_records(memory_dir):
+        starts = _card_starts(record)
+        if not starts:
+            continue
+        counts.append(len(starts))
+        firsts.append(starts[0])
+        gaps.extend(b - a for a, b in zip(starts, starts[1:]))
+    if not firsts:
+        return SplitPrior()
+    target = Counter(counts).most_common(1)[0][0]
+    if len(firsts) < PRIOR_MIN_SAMPLES:
+        return SplitPrior(samples=len(firsts), card_target=target)
+    return SplitPrior(
+        samples=len(firsts),
+        card_target=target,
+        first_card=(min(firsts), max(firsts)),
+        card_gap=(min(gaps), max(gaps)) if gaps else DEFAULT_CARD_GAP,
+    )
+
+
+def _range_summary(values: list[float]) -> dict | None:
+    if not values:
+        return None
+    return {
+        "min": round(min(values), 3),
+        "median": round(float(np.median(values)), 3),
+        "max": round(max(values), 3),
+    }
+
+
+def summarize_split_memory(memory_dir: Path) -> dict:
+    """Human-readable summary of what the memory knows (written as patterns.json)."""
+    records = read_split_records(memory_dir)
+    firsts: list[float] = []
+    gaps: list[float] = []
+    counts: list[int] = []
+    for record in records:
+        starts = _card_starts(record)
+        counts.append(len(starts))
+        firsts.append(starts[0])
+        gaps.extend(b - a for a, b in zip(starts, starts[1:]))
+    prior = load_split_prior(memory_dir)
+    return {
+        "samples": len(records),
+        "card_counts": dict(Counter(counts)),
+        "first_card_seconds": _range_summary(firsts),
+        "card_gap_seconds": _range_summary(gaps),
+        "search": {
+            "first_card_window_seconds": list(prior.first_card),
+            "card_gap_window_seconds": list(prior.card_gap),
+            "pad_seconds": PRIOR_PAD,
+            "min_window_seconds": PRIOR_MIN_WINDOW,
+            "min_samples_for_learned": PRIOR_MIN_SAMPLES,
+        },
+        "episodes": [record.get("episode") or Path(str(record.get("source", "?"))).stem for record in records],
+    }
+
+
+def remember_split(memory_dir: Path, result: dict) -> Path | None:
+    """Remember a healthy split so later runs can search smaller windows.
+
+    Only a split a human would accept is worth remembering: the same anomalies
+    ``--confirm-anomaly`` stops on (card count, snapped ends, 8~13 minute
+    stories) gate the record, plus every split card must really carry title
+    text. A mis-detected episode therefore cannot skew the windows later runs
+    decode.
+    """
+    try:
+        episodes = result.get("episodes") or []
+        cards = result.get("title_cards") or []
+        stem = Path(str(result.get("source") or "")).stem
+        if not stem or not episodes or not cards:
+            return None
+        issues = split_anomalies(cards, episodes)
+        if any(not card.get("has_title_text", True) for card in cards):
+            issues.append("存在没有大标题文字的候选")
+        if issues:
+            print(f"  未记录分割记忆: {'; '.join(issues)}")
+            return None
+        record = {
+            "episode": stem,
+            "source": result.get("source"),
+            "fps": result.get("fps"),
+            "duration": result.get("duration"),
+            "intro_discarded": result.get("intro_discarded"),
+            "cards": [
+                {
+                    "start": card.get("start"),
+                    "end": card.get("end"),
+                    "abrupt_start": card.get("abrupt_start"),
+                    "abrupt_end": card.get("abrupt_end"),
+                }
+                for card in cards
+            ],
+            "episodes": [
+                {
+                    "name": ep.get("name"),
+                    "start": ep.get("start"),
+                    "end": ep.get("end"),
+                    "end_source": ep.get("end_source"),
+                    "end_ref": ep.get("end_ref"),
+                    "end_sim": ep.get("end_sim"),
+                }
+                for ep in episodes
+            ],
+            "recorded_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        }
+        memory_dir.mkdir(parents=True, exist_ok=True)
+        path = memory_dir / f"{stem}.json"
+        path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+        (memory_dir / PATTERNS_NAME).write_text(
+            json.dumps(summarize_split_memory(memory_dir), ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return path
+    except (OSError, TypeError, ValueError, KeyError) as exc:
+        print(f"  分割记忆写入失败: {exc}")
+        return None
+
+
+def _merged_cards(cards: list[Candidate]) -> list[Candidate]:
+    """Candidates sorted by start, overlapping finds of one card merged."""
+    merged: list[Candidate] = []
+    for c in sorted(cards, key=lambda c: c.start):
+        if merged and c.start < merged[-1].end:
+            prev = merged[-1]
+            if c.end > prev.end:
+                prev.end = c.end
+                prev.duration = prev.end - prev.start
+            continue
+        merged.append(c)
+    return merged
+
+
+def _cards_from_runs(
+    cap: cv2.VideoCapture,
+    fps: float,
+    samples: list[Sample],
+    runs: list[tuple[int, int, float]],
+    min_duration: float,
+    pad: float,
+    text_filter: bool,
+) -> list[Candidate]:
+    """Refine + verify each stable run into a title-card candidate."""
     cards: list[Candidate] = []
     for a, b, min_sim in runs:
         if is_black_or_solid(samples, a, b):
@@ -942,20 +1271,122 @@ def detect_title_cards(
                 continue
             print(" -> 保留 (text_filter off)")
         cards.append(cand)
+    return cards
 
-    # Merge candidates that refined into overlapping regions (same card found twice)
-    cards.sort(key=lambda c: c.start)
-    merged: list[Candidate] = []
-    for c in cards:
-        if merged and c.start < merged[-1].end:
-            prev = merged[-1]
-            if c.end > prev.end:
-                prev.end = c.end
-                prev.duration = prev.end - prev.start
-            continue
-        merged.append(c)
 
+def _scan_cards(
+    cap: cv2.VideoCapture,
+    fps: float,
+    t0: float,
+    t1: float,
+    interval: float,
+    anchor_sim: float,
+    min_duration: float,
+    pad: float,
+    text_filter: bool,
+    stop_when_found: bool = False,
+) -> tuple[list[Candidate], float]:
+    """Decode ``[t0, t1]`` and return ``(cards, video seconds actually decoded)``.
+
+    With ``stop_when_found`` the window is decoded in SCAN_CHUNK slices and
+    abandoned as soon as one card is completely visible in the samples: a
+    window that is only meant to hold the NEXT card then costs nothing beyond
+    that card, instead of the whole predicted span. Already-checked runs are
+    not re-refined when a later slice re-runs the run finding.
+    """
+    samples: list[Sample] = []
+    cards: list[Candidate] = []
+    checked: list[int] = []
+    cursor = t0
+    reached = t0
+    while cursor < t1:
+        chunk_end = min(t1, cursor + SCAN_CHUNK)
+        samples += scan_samples(cap, fps, interval, cursor, chunk_end)
+        if not samples:
+            break
+        reached = samples[-1].t
+        runs = find_stable_runs(samples, anchor_sim, min_duration)
+        # a run touching the last sample may still be growing (its exit cut has
+        # not been seen yet), so only closed runs are worth refining
+        closed = [r for r in runs if r[1] < len(samples) - 1 and r[0] not in checked]
+        if closed:
+            checked.extend(r[0] for r in closed)
+            found = _cards_from_runs(cap, fps, samples, closed, min_duration, pad, text_filter)
+            cards += found
+            if found and stop_when_found:
+                return cards, reached
+        cursor = chunk_end
+    pending = [r for r in find_stable_runs(samples, anchor_sim, min_duration) if r[0] not in checked]
+    cards += _cards_from_runs(cap, fps, samples, pending, min_duration, pad, text_filter)
+    return _merged_cards(cards), reached
+
+
+def detect_title_cards(
+    video: Path,
+    interval: float,
+    anchor_sim: float,
+    min_duration: float,
+    pad: float,
+    text_filter: bool = True,
+    prior: SplitPrior | None = None,
+    use_prior: bool = True,
+) -> tuple[float, float, list[Candidate]]:
+    """Detect title cards, searching the memory's windows unless told otherwise.
+
+    The prior says where cards usually sit; every window is still decoded and
+    every candidate refined on the frames themselves, so accuracy is unchanged
+    and only the scanned span shrinks. A window that holds no card falls back
+    to a scan from there to the video end, and stops when the episode already
+    has as many cards as the memory expects.
+    """
+    cap = open_capture(video)
+    if not cap.isOpened():
+        raise SystemExit(f"无法打开视频: {video}")
+    fps = cap.get(cv2.CAP_PROP_FPS) or 24.0
+    frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    duration = frames / fps if frames else 0.0
+
+    print(f"视频: {video.name}  fps={fps:.3f}  帧数={frames}  时长={fmt_time(duration)}")
+    prior = prior or SplitPrior()
+    cards: list[Candidate] = []
+    scanned = 0.0
+    if not use_prior:
+        print("分割记忆: 已关闭 (--no-prior), 整片扫描")
+        cards, reached = _scan_cards(cap, fps, 0.0, duration, interval, anchor_sim, min_duration, pad, text_filter)
+        scanned = max(0.0, reached)
+    else:
+        if prior.samples:
+            print(
+                f"分割记忆: {prior.samples} 集 (每集 {prior.card_target} 张标题卡, "
+                f"首卡 {fmt_time(prior.first_card[0])}-{fmt_time(prior.first_card[1])}, "
+                f"卡间隔 {prior.card_gap[0] / 60:.1f}-{prior.card_gap[1] / 60:.1f} 分钟)"
+            )
+        else:
+            print(f"分割记忆: 空 (按节目固定结构搜索, 记满 {PRIOR_MIN_SAMPLES} 集后自动收窄")
+        window = prior.first_card_window(duration)
+        while window is not None:
+            t0, t1 = window
+            print(f"  搜索窗口 {fmt_time(t0)} - {fmt_time(t1)}")
+            found, reached = _scan_cards(
+                cap, fps, t0, t1, interval, anchor_sim, min_duration, pad, text_filter, stop_when_found=True
+            )
+            cards += found
+            scanned += max(0.0, reached - t0)
+            if found:
+                window = prior.next_card_window(max(c.start for c in found), duration)
+                continue
+            if len(_merged_cards(cards)) >= prior.card_target:
+                print("  该窗口无标题卡, 已有预期集数, 停止搜索")
+                break
+            print("  该窗口无标题卡, 回退: 从窗口起点扫描到片尾")
+            more, reached = _scan_cards(cap, fps, t0, duration, interval, anchor_sim, min_duration, pad, text_filter)
+            cards += more
+            scanned += max(0.0, reached - t0)
+            break
+
+    merged = _merged_cards(cards)
     cap.release()
+    print(f"扫描 {scanned:.0f}s / 全片 {duration:.0f}s ({scanned / duration:.0%}) -> 候选标题卡 {len(merged)} 个")
     return fps, duration, merged
 
 
@@ -1076,9 +1507,7 @@ def save_preview(
         # so the grid stacks (rows keep their own height)
         height = max(t.shape[0] for t in thumbs)
         thumbs = [
-            t
-            if t.shape[0] == height
-            else np.vstack([t, np.full((height - t.shape[0], t.shape[1], 3), 32, np.uint8)])
+            t if t.shape[0] == height else np.vstack([t, np.full((height - t.shape[0], t.shape[1], 3), 32, np.uint8)])
             for t in thumbs
         ]
         cols = min(3, len(thumbs))
@@ -1300,6 +1729,22 @@ def main() -> int:
         action="store_true",
         help="关闭参考结尾图, 只用黑帧对齐结尾 (参考图命中的时间优先于黑帧, 本参数可退回旧行为)",
     )
+    p.add_argument(
+        "--memory-dir",
+        type=Path,
+        default=MEMORY_DIR,
+        help=f"分割记忆目录, 每个健康分割写一条 <集号>.json + patterns.json (默认 {MEMORY_DIR})",
+    )
+    p.add_argument(
+        "--no-prior",
+        action="store_true",
+        help="忽略分割记忆的先验窗口, 整片扫描 (旧行为; 先验只决定在哪找, 不影响精确边界)",
+    )
+    p.add_argument(
+        "--no-memory",
+        action="store_true",
+        help="不把本次分割结果写入分割记忆 (默认健康分割会记录, 供后续集数收窄搜索窗口)",
+    )
     args = p.parse_args()
 
     if not args.video.is_file():
@@ -1316,11 +1761,19 @@ def main() -> int:
             print("重新分割请加 --force。")
             return 0
 
+    prior = load_split_prior(args.memory_dir)
     # Preview keeps NOTEXT candidates (labelled) so nothing is hidden; cut
     # mode drops them unless --no-text-filter.
     text_filter = not args.no_text_filter and not args.preview
     fps, duration, cards = detect_title_cards(
-        args.video, args.interval, args.sim, args.min_duration, args.pad, text_filter=text_filter
+        args.video,
+        args.interval,
+        args.sim,
+        args.min_duration,
+        args.pad,
+        text_filter=text_filter,
+        prior=prior,
+        use_prior=not args.no_prior,
     )
 
     print("\n检测到候选:")
@@ -1472,6 +1925,14 @@ def main() -> int:
             return 2
 
     cut_episodes(args.video, episodes, args.output_dir, args.copy, force_cpu=args.cpu, force=args.force, fps=fps)
+    if args.no_memory:
+        print("完成。")
+        return 0
+    # A healthy split is worth remembering: later runs then decode only the
+    # windows it predicts instead of the whole broadcast.
+    record = remember_split(args.memory_dir, result)
+    if record is not None:
+        print(f"分割记忆已更新: {record} (patterns.json 汇总同目录)")
     print("完成。")
     return 0
 

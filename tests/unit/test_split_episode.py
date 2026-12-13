@@ -1,8 +1,10 @@
+import json
 from pathlib import Path
 from unittest.mock import MagicMock, call, patch
 
 import cv2
 import numpy as np
+import pytest
 
 from scripts import split_episode
 
@@ -279,3 +281,305 @@ def test_title_line_survives_chaining_with_background_art():
     assert len(title) == 1
     assert len(title[0]) >= split_episode.TEXT_LINE_MIN
     assert np.median([b[3] for b in title[0]]) / h > 0  # sanity: heights carried through
+
+
+def _title_line(**overrides):
+    """A line measured off a real Doraemon title card (946's ぼくを、ぼくの先生に)."""
+    stats = dict(cy=0.16, med_h=0.175, density=0.07, cx=0.50, x0=0.07, x1=0.93, contrast=107.0)
+    stats.update(overrides)
+    return split_episode.LineStats(**stats)
+
+
+def test_title_line_needs_big_text_in_the_top_band():
+    """A still of characters in the yard clustered glyph-sized stroke-dense boxes
+    around y=0.38 with a flat interior, and that is not a title card: the title
+    must be BIG text at the TOP of the frame."""
+    assert split_episode._is_title_line(_title_line())
+    # mid-frame clutter: a held cel's art, not the card's title
+    assert not split_episode._is_title_line(_title_line(cy=0.376))
+    assert not split_episode._is_title_line(_title_line(cy=0.50))
+    # a title is centred and stays off the frame edges
+    assert not split_episode._is_title_line(_title_line(cx=0.30))
+    assert not split_episode._is_title_line(_title_line(x0=0.0))
+    assert not split_episode._is_title_line(_title_line(x1=1.0))
+    # texture that only looks stroke-dense (foliage measures ~40) is not text
+    assert not split_episode._is_title_line(_title_line(contrast=40.0))
+    # corner logos / mini captions are too small to be a title
+    assert not split_episode._is_title_line(_title_line(med_h=0.08))
+
+
+def _flat_card(text_cy: float, size=(540, 960), text="ABC DEFG") -> np.ndarray:
+    """Flat card with big dark-outlined white text centred at ``text_cy``."""
+    frame = np.zeros((size[0], size[1], 3), np.uint8)
+    frame[:] = (230, 200, 150)
+    ramp = np.linspace(0, 40, size[0], dtype=np.uint8)[:, None, None]
+    frame = np.clip(frame.astype(np.int16) + ramp, 0, 255).astype(np.uint8)
+    scale, thick = 2.6, 6
+    (tw, th), _base = cv2.getTextSize(text, cv2.FONT_HERSHEY_DUPLEX, scale, thick)
+    x, y = (size[1] - tw) // 2, int(text_cy * size[0]) + th // 2
+    cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_DUPLEX, scale, (255, 255, 255), thick + 6, cv2.LINE_AA)
+    cv2.putText(frame, text, (x, y), cv2.FONT_HERSHEY_DUPLEX, scale, (20, 20, 20), thick, cv2.LINE_AA)
+    return frame
+
+
+def test_has_title_text_accepts_a_card_whose_title_is_at_the_top():
+    assert split_episode.has_title_text(_flat_card(0.16))
+
+
+def test_has_title_text_rejects_the_same_text_when_it_sits_mid_frame():
+    """Same glyphs, wrong place: a mid-frame title means this still is ordinary
+    content (or an in-story caption), not the card that opens a story."""
+    assert not split_episode.has_title_text(_flat_card(0.50))
+    assert not split_episode.has_title_text(_flat_card(0.72))
+
+
+# --- split memory: learned search windows ------------------------------------
+
+
+def _memory_record(stem: str, card_starts: tuple[float, ...]) -> dict:
+    """One remembered episode: cards every ``card_starts`` seconds."""
+    return {
+        "episode": stem,
+        "source": f"{stem}.mp4",
+        "fps": 30.0,
+        "duration": 1500.0,
+        "intro_discarded": True,
+        "cards": [{"start": s, "end": s + 6.0} for s in card_starts],
+        "episodes": [
+            {"name": f"{stem}_{i + 1}", "start": s, "end": s + 600.0, "end_source": "ref"}
+            for i, s in enumerate(card_starts)
+        ],
+    }
+
+
+def _write_memory(memory_dir: Path, records: list[dict]) -> None:
+    memory_dir.mkdir(parents=True, exist_ok=True)
+    for record in records:
+        (memory_dir / f"{record['episode']}.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_cold_memory_falls_back_to_the_structural_defaults(tmp_path):
+    prior = split_episode.load_split_prior(tmp_path / "memory")
+    assert prior.samples == 0
+    assert prior.first_card == split_episode.DEFAULT_FIRST_CARD
+    assert prior.card_gap == split_episode.DEFAULT_CARD_GAP
+    assert prior.card_target == split_episode.EXPECTED_TITLE_CARDS
+
+
+def test_memory_learns_the_card_spacing_once_enough_episodes(tmp_path):
+    """Six remembered episodes -> the windows come from what they measured."""
+    memory = tmp_path / "memory"
+    _write_memory(memory, [_memory_record(str(940 + i), (74.0 + 2 * i, 823.0 + 3 * i)) for i in range(6)])
+
+    prior = split_episode.load_split_prior(memory)
+
+    assert prior.samples == 6
+    assert prior.card_target == 2
+    assert prior.first_card == (74.0, 84.0)
+    assert prior.card_gap == (pytest.approx(749.0), pytest.approx(754.0))
+
+
+def test_a_single_episode_does_not_pin_the_search_to_its_own_timing(tmp_path):
+    """One sample is noise: it is counted, but the known structure still rules
+    the windows, so a shifted OP cannot hide card #1."""
+    memory = tmp_path / "memory"
+    _write_memory(memory, [_memory_record("946", (74.0, 823.0))])
+
+    prior = split_episode.load_split_prior(memory)
+
+    assert prior.samples == 1
+    assert prior.card_target == 2
+    assert prior.first_card == split_episode.DEFAULT_FIRST_CARD
+    assert prior.card_gap == split_episode.DEFAULT_CARD_GAP
+
+
+def test_corrupt_memory_files_are_ignored(tmp_path):
+    memory = tmp_path / "memory"
+    _write_memory(memory, [_memory_record("946", (74.0, 823.0))])
+    (memory / "broken.json").write_text("not json", encoding="utf-8")
+    (memory / "empty.json").write_text("{}", encoding="utf-8")
+
+    assert [r["episode"] for r in split_episode.read_split_records(memory)] == ["946"]
+
+
+def test_search_window_is_padded_clamped_and_has_a_width_floor():
+    # a single remembered value is widened to the floor before the pad
+    lo, hi = split_episode._search_window((700.0, 700.0), 1500.0)
+    assert hi - lo == pytest.approx(split_episode.PRIOR_MIN_WINDOW + 2 * split_episode.PRIOR_PAD)
+    # clamped to the video start
+    lo, hi = split_episode._search_window((1.0, 200.0), 1500.0)
+    assert lo == 0.0
+    assert hi == pytest.approx(200.0 + split_episode.PRIOR_PAD)
+    # entirely past the end -> nothing left to scan
+    assert split_episode._search_window((1600.0, 1700.0), 1500.0) is None
+
+
+def _healthy_result() -> dict:
+    return {
+        "source": "947.mp4",
+        "fps": 30.0,
+        "duration": 1500.0,
+        "intro_discarded": True,
+        "episodes": [
+            {
+                "name": "947_1",
+                "start": 74.0,
+                "end": 700.0,
+                "end_source": "ref",
+                "end_ref": "end1.jpg",
+                "end_sim": 0.986,
+                "end_frame": 21000,
+            },
+            {
+                "name": "947_2",
+                "start": 822.0,
+                "end": 1369.0,
+                "end_source": "ref",
+                "end_ref": "end2.jpg",
+                "end_sim": 0.981,
+                "end_frame": 41070,
+            },
+        ],
+        "title_cards": [
+            {"start": 74.0, "end": 80.0, "abrupt_start": True, "abrupt_end": True, "has_title_text": True},
+            {"start": 822.0, "end": 828.0, "abrupt_start": True, "abrupt_end": True, "has_title_text": True},
+        ],
+    }
+
+
+def test_remember_split_records_the_episode_and_its_summary(tmp_path):
+    memory = tmp_path / "memory"
+    path = split_episode.remember_split(memory, _healthy_result())
+
+    assert path == memory / "947.json"
+    record = json.loads(path.read_text(encoding="utf-8"))
+    assert [card["start"] for card in record["cards"]] == [74.0, 822.0]
+    assert record["episodes"][1]["end_ref"] == "end2.jpg"
+    summary = json.loads((memory / "patterns.json").read_text(encoding="utf-8"))
+    assert summary["samples"] == 1
+    assert summary["card_counts"] == {"2": 1}
+    assert summary["episodes"] == ["947"]
+
+
+def test_remember_split_refuses_a_split_with_an_unsnapped_end(tmp_path):
+    """A story end nobody located is exactly what an operator would fix by hand,
+    so it must not become prior knowledge for later episodes."""
+    memory = tmp_path / "memory"
+    result = _healthy_result()
+    result["episodes"][0].pop("end_frame")
+
+    assert split_episode.remember_split(memory, result) is None
+    assert not (memory / "947.json").exists()
+
+
+def test_remember_split_refuses_a_candidate_without_title_text(tmp_path):
+    memory = tmp_path / "memory"
+    result = _healthy_result()
+    result["title_cards"][1]["has_title_text"] = False
+
+    assert split_episode.remember_split(memory, result) is None
+    assert not (memory / "947.json").exists()
+
+
+class _FakeVideoCap:
+    """Just enough of a VideoCapture for detect_title_cards' frame bookkeeping."""
+
+    def __init__(self, fps: float = 30.0, frames: int = 45000):
+        self._fps = fps
+        self._frames = frames
+
+    def isOpened(self) -> bool:  # noqa: N802 - mirrors cv2.VideoCapture
+        return True
+
+    def get(self, prop: int):
+        if prop == cv2.CAP_PROP_FPS:
+            return self._fps
+        if prop == cv2.CAP_PROP_FRAME_COUNT:
+            return self._frames
+        return 0.0
+
+    def release(self) -> None:
+        pass
+
+
+def _candidate(start: float, end: float) -> split_episode.Candidate:
+    return split_episode.Candidate(
+        start=start,
+        end=end,
+        duration=end - start,
+        similarity=0.9995,
+        abrupt_start=True,
+        abrupt_end=True,
+        ref_sig=np.zeros(split_episode.SIG_SIZE[::-1], np.uint8),
+    )
+
+
+def _planned_cards(
+    monkeypatch, prior: split_episode.SplitPrior, responses: list[tuple[list, float]], frames: int = 45000
+) -> list[tuple]:
+    """Run detect_title_cards against scripted windows; returns the calls made."""
+    calls: list[tuple] = []
+
+    def fake_scan(cap, fps, t0, t1, interval, anchor_sim, min_duration, pad, text_filter, stop_when_found=False):
+        calls.append((round(t0, 3), round(t1, 3), stop_when_found))
+        return responses.pop(0)
+
+    monkeypatch.setattr(split_episode, "_scan_cards", fake_scan)
+    monkeypatch.setattr(split_episode, "open_capture", lambda video: _FakeVideoCap(frames=frames))
+    split_episode.detect_title_cards(Path("947.mp4"), 0.5, 0.999, 5.0, 2.0, prior=prior)
+    return calls
+
+
+def test_detection_decodes_only_the_planned_windows(monkeypatch):
+    """Two cards found in two windows: nothing else is decoded, and every
+    window stops as soon as its card is complete."""
+    prior = split_episode.SplitPrior(samples=8, card_target=2, first_card=(60.0, 90.0), card_gap=(700.0, 760.0))
+    calls = _planned_cards(
+        monkeypatch,
+        prior,
+        [([_candidate(74.0, 80.0)], 100.0), ([_candidate(822.0, 828.0)], 830.0)],
+    )
+
+    assert calls[0] == (0.0, 165.0, True)  # first-card window: floored, padded, clamped
+    assert calls[1] == (714.0, 894.0, True)  # one story after card #1
+    assert len(calls) == 2  # nothing fits after card #2, so no window is scheduled
+
+
+def test_missing_card_falls_back_to_a_scan_of_the_remainder(monkeypatch):
+    """When the prior is wrong the run must still find the episode's cards: the
+    empty window triggers one scan from there to the end."""
+    prior = split_episode.SplitPrior(samples=8, card_target=2, first_card=(60.0, 90.0), card_gap=(700.0, 760.0))
+    calls = _planned_cards(
+        monkeypatch,
+        prior,
+        [([_candidate(74.0, 80.0)], 100.0), ([], 860.0), ([_candidate(1100.0, 1106.0)], 1499.0)],
+    )
+
+    assert len(calls) == 3
+    assert calls[2] == (714.0, 1500.0, False)  # fallback scans on to the video end
+
+
+def test_an_empty_window_stops_once_the_expected_cards_are_in(monkeypatch):
+    """A 2-card episode must not pay for a scan of the rest of the file just
+    because the memory expects a card every story."""
+    prior = split_episode.SplitPrior(samples=8, card_target=2, first_card=(60.0, 90.0), card_gap=(700.0, 760.0))
+    calls = _planned_cards(
+        monkeypatch,
+        prior,
+        [([_candidate(74.0, 80.0)], 100.0), ([_candidate(822.0, 828.0)], 830.0), ([], 1000.0)],
+        frames=66000,  # a 36-minute video: a third window does fit inside it
+    )
+
+    assert len(calls) == 3
+    assert calls[2][2] is True  # the third window was searched...
+    # ...and it stopped there: no fallback scan of the rest of the file follows
+
+
+def test_no_window_is_scheduled_where_no_story_could_fit():
+    """A card late in the file cannot open a story of its own, so the prediction
+    is dropped instead of decoding the tail."""
+    prior = split_episode.SplitPrior(samples=8, first_card=(74.0, 74.0), card_gap=(749.0, 754.0))
+
+    assert prior.next_card_window(74.0, 1499.0) is not None
+    # 823 + 749 lands within 8 minutes of the end -> impossible
+    assert prior.next_card_window(823.0, 1499.0) is None
