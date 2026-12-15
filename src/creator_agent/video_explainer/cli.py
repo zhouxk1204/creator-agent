@@ -1,5 +1,6 @@
 """从仓库根目录运行 video-explainer；所有路径都可显式覆盖。"""
 
+import json
 from pathlib import Path
 from typing import Annotated
 
@@ -22,6 +23,9 @@ def explain(
     config: Annotated[Path, typer.Option(help="本地模型接口配置。 ")] = Path("config/video-explainer.toml"),
     from_stage: Annotated[Stage | None, typer.Option(help="从此阶段强制重做；默认自动续跑。 ")] = None,
     through: Annotated[Stage, typer.Option(help="完成此阶段即停。 ")] = Stage.narration,
+    cast: Annotated[
+        Path | None, typer.Option(help="可选的人物名单 JSON：给出统一称呼、外观，以及每个时间段在场的人。")
+    ] = None,
 ) -> None:
     """从视频和字幕生成带原片时间、逐句引用依据的中文解说。"""
     try:
@@ -36,6 +40,7 @@ def explain(
                 Chat(client, settings.text),
                 from_stage=from_stage,
                 through=through,
+                cast=json.loads(cast.read_text(encoding="utf-8")) if cast else None,
                 report=typer.echo,
             )
     except (OSError, RuntimeError, ValueError, KeyError) as exc:

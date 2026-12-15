@@ -102,6 +102,7 @@ def run(
     *,
     from_stage: Stage | None = None,
     through: Stage = Stage.narration,
+    cast: dict | None = None,
     report: Callable[[str], None] = print,
 ) -> Path:
     stages = list(Stage)
@@ -171,8 +172,11 @@ def run(
                             dialogues,
                             prompt_config,
                             file_hash(PROMPTS / "event_analysis.txt"),
+                            cast,
                         ),
-                        lambda: build_events(frames, observations, profiles, dialogues, text),
+                        lambda: build_events(
+                            frames, observations, profiles, dialogues, text, cast, path.with_name("windows.jsonl")
+                        ),
                         force,
                         report,
                     )
@@ -182,8 +186,8 @@ def run(
                     lines = _rows(
                         path,
                         "lines",
-                        signature(events, prompt_config, file_hash(PROMPTS / "narration.txt")),
-                        lambda: generate_narration(events, text),
+                        signature(events, prompt_config, file_hash(PROMPTS / "narration.txt"), cast),
+                        lambda: generate_narration(events, text, cast, path.with_name("windows.jsonl")),
                         force,
                         report,
                     )
